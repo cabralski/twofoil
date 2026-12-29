@@ -53,7 +53,9 @@ def run_golay_24_12_8() -> None:
     elapsed = time.perf_counter() - t0
 
     # Exact Forney-Trott trellis state-space profile across cuts 1..23 (Theorem A.1)
-    cut_profile = [tw.abelian_cut_rank(GOLAY_H, range(k), modulus=2) for k in range(1, 24)]
+    from twofoil.abelian import abelian_cut_rank
+
+    cut_profile = [abelian_cut_rank(GOLAY_H, range(k), modulus=2) for k in range(1, 24)]
 
     print("=== 3A. Extended Binary Golay Code [24, 12, 8] (2^24 ambient space) ===")
     print(f"  Abelian eliminated vars (Lemma A.4): {len(p.eliminated_abelian_vars)} / 24")

@@ -56,7 +56,7 @@ def run_grid_reliability() -> None:
     scrambled = list(edges)
     random.Random(42).shuffle(scrambled)
     t_ord0 = time.perf_counter()
-    auto_edges = tw.graph.order_edges(scrambled, terminals=(src, dst), planner="auto", trials=64, seed=0)
+    auto_edges = tw.graph.order_edges(scrambled, terminals=(src, dst), planner="auto")
     t_ord = time.perf_counter() - t_ord0
     sc_shuf = tw.graph.score_edge_order(scrambled, terminals=(src, dst))
     sc_auto = tw.graph.score_edge_order(auto_edges, terminals=(src, dst))
@@ -84,33 +84,22 @@ def run_grid_reliability() -> None:
     print(f"  Upgrade interior    (1,2)-(1,3): +{float(p_up_mid - p_base)*100:.4f}%  (-> {float(p_up_mid):.8f})")
 
 
-def run_spanning_tree_matroid_capacity() -> None:
-    """ATG Appendix B (Theorem B.1): estimate spanning-tree matroid capacity of a 3x4 grid."""
-    rows, cols = 3, 4
-    edges = build_grid_edges(rows, cols)
-    verts = [(r, c) for r in range(rows) for c in range(cols)]
-    v2i = {v: i for i, v in enumerate(verts)}
-    # Reduced oriented incidence matrix (drop last vertex so column bases == spanning trees!)
-    n_rows = len(verts) - 1
-    vectors: list[list[float]] = []
-    points: list[tuple[float, float]] = []
-    for (u, v) in edges:
-        col = [0.0] * n_rows
-        if v2i[u] < n_rows:
-            col[v2i[u]] = 1.0
-        if v2i[v] < n_rows:
-            col[v2i[v]] = -1.0
-        vectors.append(col)
-        # Place each edge at its geometric midpoint in R^2
-        points.append((0.5 * (u[1] + v[1]), 0.5 * (u[0] + v[0])))
+def run_spanning_tree_count() -> None:
+    """Exact Kirchhoff Matrix-Tree spanning-tree count of a 10x10 grid (2^180 subgraphs)."""
+    edges = build_grid_edges(10, 10)
+
+    def grid_trees():
+        active = {e: tw.choose((0, 1)) for e in edges}
+        tw.graph.require_spanning_tree(edges, active)
 
     t0 = time.perf_counter()
-    cap_bits = tw.matroid_capacity(vectors, points, trials=1500, seed=0, base2=True)
+    cnt, stats = tw.count(grid_trees, return_stats=True)
     elapsed = time.perf_counter() - t0
-    print("\n=== 6B. ATG Appendix B: Logistic-Matroid Capacity of 3x4 Grid Spanning Trees ===")
-    print(f"  Estimated planar capacity F:     {cap_bits:.3f} bits ({elapsed * 1000:.1f} ms)")
+    print("\n=== 6B. Exact 10x10 Grid Spanning Trees via Kirchhoff Matrix-Tree (2^180 subgraphs) ===")
+    print(f"  Exact count ({len(str(cnt))} digits): {cnt:,}")
+    print(f"  Backend: {stats.backend} ({elapsed * 1000:.1f} ms)")
 
 
 if __name__ == "__main__":
     run_grid_reliability()
-    run_spanning_tree_matroid_capacity()
+    run_spanning_tree_count()

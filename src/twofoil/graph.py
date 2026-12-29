@@ -9,12 +9,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Hashable, Mapping, Sequence
 
-from twofoil.gaussian import gaussian_sweep_orders
-from twofoil.geometry import (
-    embed_hypergraph_2d,
-    graphic_matroid_capacity,
-    log2_sum_exp2,
-)
+from twofoil.geometry import log2_sum_exp2
 from twofoil.ir import (
     Expr,
     GraphConstraintSpec,
@@ -544,9 +539,6 @@ def _order_component_edges(
     n_verts: int,
     *,
     planner: str,
-    trials: int,
-    radius: int,
-    seed: int,
 ) -> list[int]:
     """Optimize streaming edge order for one connected component."""
     if len(comp_eids) <= 2 or planner in ("input", "none"):
@@ -563,15 +555,12 @@ def _order_component_edges(
 
     _add_candidate(comp_eids)
 
-    # Build vertex adjacency and hyperedge list on this component
     adj: list[list[int]] = [[] for _ in range(n_verts)]
-    vertex_hyperedges: list[tuple[tuple[int, int], float]] = []
     for eid in comp_eids:
         u, v = edge_u[eid], edge_v[eid]
         if u != v:
             adj[u].append(v)
             adj[v].append(u)
-            vertex_hyperedges.append(((u, v), 1.0))
 
     if planner in ("greedy", "auto"):
         starts: list[int] = []
@@ -588,35 +577,6 @@ def _order_component_edges(
             _add_candidate(g_ord)
             _add_candidate(list(reversed(g_ord)))
 
-    if planner in ("geometric", "auto") and vertex_hyperedges:
-        pos = embed_hypergraph_2d(comp_verts, vertex_hyperedges)
-        px = [pos[v][0] for v in comp_verts]
-        py = [pos[v][1] for v in comp_verts]
-        num_angles = 36 if len(comp_verts) <= 1000 else 12
-        local_idxs = list(range(len(comp_verts)))
-        seen_vorders: set[tuple[int, ...]] = set()
-        for k in range(num_angles):
-            theta = math.pi * k / num_angles
-            gx, gy = math.cos(theta), math.sin(theta)
-            proj = [gx * px[i] + gy * py[i] for i in local_idxs]
-            ordered = tuple(comp_verts[i] for i in sorted(local_idxs, key=lambda i: (proj[i], comp_verts[i])))
-            for v_ord in (ordered, tuple(reversed(ordered))):
-                if v_ord not in seen_vorders:
-                    seen_vorders.add(v_ord)
-                    _add_candidate(_edges_from_vertex_order(v_ord, comp_eids, edge_u, edge_v, n_verts))
-
-    if planner in ("gaussian", "auto") and vertex_hyperedges:
-        g_vorders = gaussian_sweep_orders(
-            comp_verts,
-            vertex_hyperedges,
-            trials=trials,
-            radius=radius,
-            seed=seed,
-        )
-        for v_ord in g_vorders:
-            _add_candidate(_edges_from_vertex_order(v_ord, comp_eids, edge_u, edge_v, n_verts))
-
-    # Score every candidate using the exact active-vertex frontier scorer
     scored: list[tuple[tuple[int, float, float], list[int]]] = []
     for cand in candidates:
         sc, _ = _score_order_fast(cand, edge_u, edge_v, is_term, n_verts)
@@ -629,7 +589,6 @@ def _order_component_edges(
         return _refine_edge_order(comp_eids, edge_u, edge_v, is_term, n_verts)
 
     if planner == "auto":
-        # Polish the best 2 distinct candidates with bounded local refinement
         for _, cand in scored[:2]:
             refined = _refine_edge_order(cand, edge_u, edge_v, is_term, n_verts)
             r_score, _ = _score_order_fast(refined, edge_u, edge_v, is_term, n_verts)
@@ -645,9 +604,6 @@ def order_edges(
     terminals: Sequence[Hashable] | None = (),
     *,
     planner: str = "auto",
-    trials: int = 64,
-    radius: int = 3,
-    seed: int = 0,
 ) -> list[tuple[Hashable, Hashable]]:
     """Optimize streaming edge order before tracing `edge_choices()` / `require_connected()`.
 
@@ -657,22 +613,14 @@ def order_edges(
     work `log2(sum_t B_{k_t})`.
 
     Supported `planner` values:
-    - `"auto"`: combines greedy active-frontier, 2D spectral geometric sweeps,
-      correlated Gaussian sweeps (`trials`, `seed`), and local refinement.
+    - `"auto"`: multi-start greedy active-frontier ordering + local refinement.
     - `"greedy"`: multi-start greedy minimum-active-frontier ordering.
-    - `"geometric"`: 2D spectral vertex embedding with multi-angle directional sweeps.
-    - `"gaussian"`: correlated neighborhood Gaussian sweeps (`trials`, `seed`).
-    - `"refine"` / `"local"`: local refinement (O(m) adjacent swaps, bottleneck
-      relocation, and block reversals) starting from input order.
+    - `"refine"` / `"local"`: local refinement starting from input order.
     - `"input"` / `"none"`: preserve input order unchanged.
     """
-    valid_planners = ("auto", "greedy", "geometric", "gaussian", "refine", "local", "input", "none")
+    valid_planners = ("auto", "greedy", "refine", "local", "input", "none")
     if planner not in valid_planners:
         raise ValueError(f"Unknown planner {planner!r}. Choose from {', '.join(valid_planners)}")
-    if type(trials) is not int or trials < 1:
-        raise ValueError("trials must be a positive integer")
-    if type(radius) is not int or radius < 1:
-        raise ValueError("radius must be a positive integer")
 
     m = len(edges)
     if m <= 1 or planner in ("input", "none"):
@@ -686,7 +634,6 @@ def order_edges(
         if v != u:
             inc_edges[v].append(eid)
 
-    # Decompose into connected components so independent subgraphs never overlap on the frontier.
     seen_v = [False] * n_verts
     seen_e = [False] * m
     components: list[tuple[list[int], list[int], int]] = []
@@ -712,11 +659,10 @@ def order_edges(
             n_terms = sum(1 for v in c_verts if is_term[v])
             components.append((c_verts, c_eids, n_terms))
 
-    # Process terminal-free components first so no pinned terminal inflates their frontier.
     components.sort(key=lambda item: (item[2] > 0, item[2], len(item[1])))
 
     final_eids: list[int] = []
-    for comp_idx, (c_verts, c_eids, _) in enumerate(components):
+    for c_verts, c_eids, _ in components:
         ordered_c = _order_component_edges(
             c_verts,
             c_eids,
@@ -726,9 +672,6 @@ def order_edges(
             inc_edges,
             n_verts,
             planner=planner,
-            trials=trials,
-            radius=radius,
-            seed=seed + comp_idx * 9973,
         )
         final_eids.extend(ordered_c)
 
@@ -1031,12 +974,11 @@ def require_spanning_tree(
 
 @dataclass(frozen=True)
 class GraphDiagnostic:
-    """ATG Appendix B (Theorem B.1) matroid-capacity & frontier diagnostic for a graph constraint."""
+    """Frontier and Matrix-Tree diagnostic for a graph constraint."""
 
     kind: str
     num_vertices: int
     num_edges: int
-    matroid_capacity_bits: float
     edge_order_score: EdgeOrderScore
     matrix_tree_eligible: bool = False
 
@@ -1074,44 +1016,14 @@ def diagnose_graph_constraint(
     nodes: Sequence[Node],
     *,
     matrix_tree_eligible: bool = False,
-    trials: int = 250,
-    seed: int = 0,
 ) -> GraphDiagnostic:
-    """Estimate ATG Appendix B graphic matroid capacity & active-vertex frontier metrics."""
+    """Compute active-vertex frontier metrics for a graph constraint."""
     _, _, _, n_verts = _index_graph(spec.edges, spec.terminals)
     e_score = score_edge_order(spec.edges, terminals=spec.terminals)
-    scores: list[float] | None = None
-    if len(spec.edge_nids) == len(spec.edges):
-        log_odds: list[float] = []
-        valid_scores = True
-        for nid in spec.edge_nids:
-            if not (0 <= nid < len(nodes)):
-                valid_scores = False
-                break
-            bw = _extract_binary_edge_weights(nodes[nid])
-            if bw is None:
-                valid_scores = False
-                break
-            w0, w1, _ = bw
-            f0, f1 = float(w0), float(w1)
-            if f0 > 0.0 and f1 > 0.0:
-                log_odds.append(math.log2(f1 / f0))
-            else:
-                log_odds.append(0.0)
-        if valid_scores and any(abs(s) > 1e-12 for s in log_odds):
-            scores = log_odds
-    cap_bits = graphic_matroid_capacity(
-        spec.edges,
-        scores=scores,
-        trials=trials,
-        seed=seed,
-        base2=True,
-    )
     return GraphDiagnostic(
         kind=spec.kind,
         num_vertices=n_verts,
         num_edges=len(spec.edges),
-        matroid_capacity_bits=cap_bits,
         edge_order_score=e_score,
         matrix_tree_eligible=matrix_tree_eligible,
     )

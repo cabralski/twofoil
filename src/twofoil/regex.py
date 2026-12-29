@@ -2,10 +2,178 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 from twofoil.ir import Expr, require, table
+
+
+@dataclass(frozen=True)
+class MinimizedAutomaton:
+    """Minimal canonical DFA / Moore transition table from Hopcroft partition refinement."""
+
+    start: int
+    accept: frozenset[int]
+    transitions: dict[tuple[int, Any], int]
+    alphabet: frozenset[Any]
+    state_map: dict[Any, int]
+    original_states: int
+    minimal_states: int
+
+
+def minimize_transition_table(
+    start: Any,
+    alphabet: Sequence[Any],
+    transitions: Mapping[tuple[Any, Any], Any],
+    *,
+    accept: Iterable[Any] = (),
+    state_outputs: Mapping[Any, Any] | None = None,
+    dead_state: Any = None,
+) -> MinimizedAutomaton:
+    """Exact Hopcroft partition-refinement minimization of a finite automaton or Moore table."""
+    alpha = tuple(dict.fromkeys(alphabet))
+    accept_set = set(accept)
+
+    reachable: list[Any] = [start]
+    seen: set[Any] = {start}
+    q = deque([start])
+    while q:
+        s = q.popleft()
+        for sym in alpha:
+            nxt = transitions.get((s, sym), dead_state)
+            if nxt is not None and nxt != dead_state and nxt not in seen:
+                seen.add(nxt)
+                reachable.append(nxt)
+                q.append(nxt)
+
+    orig_count = len(reachable)
+    sink = object()
+    all_states = reachable + [sink]
+
+    sig_groups: dict[Any, set[Any]] = {}
+    if state_outputs is not None:
+        for s in reachable:
+            sig = state_outputs.get(s)
+            sig_groups.setdefault(sig, set()).add(s)
+        sig_groups.setdefault(sink, set()).add(sink)
+    else:
+        acc_grp = {s for s in reachable if s in accept_set}
+        non_grp = {s for s in reachable if s not in accept_set}
+        non_grp.add(sink)
+        if acc_grp:
+            sig_groups[True] = acc_grp
+        if non_grp:
+            sig_groups[False] = non_grp
+
+    partitions: list[set[Any]] = [g for g in sig_groups.values() if g]
+    inv_trans: dict[tuple[Any, Any], set[Any]] = {}
+    for s in all_states:
+        for sym in alpha:
+            if s is sink:
+                nxt = sink
+            else:
+                raw_nxt = transitions.get((s, sym), dead_state)
+                nxt = sink if (raw_nxt is None or raw_nxt == dead_state or raw_nxt not in seen) else raw_nxt
+            inv_trans.setdefault((nxt, sym), set()).add(s)
+
+    worklist: deque[frozenset[Any]] = deque(frozenset(p) for p in partitions)
+    while worklist:
+        splitter = worklist.popleft()
+        for sym in alpha:
+            preds: set[Any] = set()
+            for tgt in splitter:
+                p_set = inv_trans.get((tgt, sym))
+                if p_set:
+                    preds.update(p_set)
+            if not preds:
+                continue
+            new_partitions: list[set[Any]] = []
+            for block in partitions:
+                inter = block & preds
+                if inter and len(inter) < len(block):
+                    diff = block - preds
+                    new_partitions.append(inter)
+                    new_partitions.append(diff)
+                    smaller = inter if len(inter) <= len(diff) else diff
+                    worklist.append(frozenset(smaller))
+                else:
+                    new_partitions.append(block)
+            partitions = new_partitions
+
+    sink_block_idx: int | None = None
+    for idx, block in enumerate(partitions):
+        if sink in block:
+            sink_block_idx = idx
+            break
+
+    raw_block_of: dict[Any, int] = {}
+    for idx, block in enumerate(partitions):
+        for s in block:
+            if s is not sink:
+                raw_block_of[s] = idx
+
+    start_block = raw_block_of[start]
+    block_to_id: dict[int, int] = {start_block: 0}
+    bfs_q = deque([start_block])
+    block_rep: dict[int, Any] = {}
+    for s in reachable:
+        b = raw_block_of[s]
+        if b not in block_rep:
+            block_rep[b] = s
+
+    min_trans: dict[tuple[int, Any], int] = {}
+    min_accept: set[int] = set()
+    if start in accept_set:
+        min_accept.add(0)
+
+    while bfs_q:
+        b = bfs_q.popleft()
+        bid = block_to_id[b]
+        rep_s = block_rep[b]
+        if rep_s in accept_set:
+            min_accept.add(bid)
+        if b == sink_block_idx and state_outputs is None:
+            continue
+        for sym in alpha:
+            raw_nxt = transitions.get((rep_s, sym), dead_state)
+            if raw_nxt is None or raw_nxt == dead_state or raw_nxt not in seen:
+                continue
+            nb = raw_block_of[raw_nxt]
+            if nb == sink_block_idx and state_outputs is None:
+                continue
+            if nb not in block_to_id:
+                block_to_id[nb] = len(block_to_id)
+                bfs_q.append(nb)
+            min_trans[(bid, sym)] = block_to_id[nb]
+
+    state_map = {s: block_to_id[b] for s, b in raw_block_of.items() if b in block_to_id}
+    return MinimizedAutomaton(
+        start=0,
+        accept=frozenset(min_accept),
+        transitions=min_trans,
+        alphabet=frozenset(alpha),
+        state_map=state_map,
+        original_states=orig_count,
+        minimal_states=len(block_to_id),
+    )
+
+
+def minimize_dfa(dfa: DFA) -> DFA:
+    """Minimize a `twofoil.regex.DFA` into its canonical minimal DFA."""
+    mini = minimize_transition_table(
+        dfa.start,
+        sorted(dfa.alphabet),
+        dfa.transitions,
+        accept=dfa.accept,
+    )
+    return DFA(
+        start=mini.start,
+        accept=mini.accept,
+        transitions=mini.transitions,
+        alphabet=mini.alphabet,
+    )
 
 
 @dataclass(frozen=True)
@@ -200,8 +368,6 @@ def compile_dfa(pattern: str, alphabet: Sequence[str]) -> DFA:
         transitions=dfa_trans,
         alphabet=frozenset(alpha),
     )
-    from twofoil.compress import minimize_dfa
-
     return minimize_dfa(raw_dfa)
 
 
@@ -308,8 +474,6 @@ def require_forbid_any(seq: Sequence[Expr], motifs: Sequence[str], alphabet: Seq
                 cur = fail[cur]
             nxt = goto[cur].get(ch, 0)
             trans[(s, ch)] = -1 if out_bad[nxt] else nxt
-
-    from twofoil.compress import minimize_transition_table
 
     alive_states = {s for s in range(len(goto)) if not out_bad[s]}
     mini = minimize_transition_table(

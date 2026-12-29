@@ -46,10 +46,12 @@ def demo_hamming_and_xor() -> None:
         tw.bits.require_parity_checks(x, H)
         return x
 
+    from twofoil.abelian import abelian_cut_rank
+
     p = tw.plan(hamming_code, keep_output=False)
     print(f"[3. XOR/Code] Hamming(7,4) codewords={tw.count(hamming_code)}, "
           f"eliminated_vars={len(p.eliminated_abelian_vars)}, "
-          f"cut_rank({{0,1,2}})={tw.abelian_cut_rank(H, [0, 1, 2], modulus=2)}")
+          f"cut_rank({{0,1,2}})={abelian_cut_rank(H, [0, 1, 2], modulus=2)}")
 
 
 def demo_dyck_gf() -> None:

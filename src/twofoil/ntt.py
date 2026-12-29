@@ -135,14 +135,6 @@ def ntt_convolve_many(
     size = 1 << (out_len - 1).bit_length()
     if (mod - 1) % size:
         raise ValueError(f"NTT length {size} does not divide mod - 1 ({mod - 1})")
-    if 1 < mod < (1 << 62) and out_len >= 16:
-        from twofoil.native import get_native_module
-
-        native_mod = get_native_module()
-        if native_mod is not None and all(
-            all(type(x) is int and 0 <= x < (1 << 62) for x in arr) for arr in arrays
-        ):
-            return native_mod.ntt_convolve_many_u64([list(a) for a in arrays], mod, root % mod)
     # Deduplicate identical distributions so tensor powers T^{\otimes k} take 1 NTT + pow(..., k, mod)
     counts: dict[tuple[int, ...], int] = {}
     for arr in arrays:

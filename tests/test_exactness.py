@@ -84,7 +84,7 @@ def test_negative_mass_rejected_for_probabilities():
         tw.weight(x - 1)
         return x
 
-    for query in (tw.dist, tw.prob, tw.sample, tw.marginals, tw.solve):
+    for query in (tw.dist, tw.prob, tw.sample, tw.marginals):
         with pytest.raises(ValueError, match="nonnegative"):
             query(model)
 

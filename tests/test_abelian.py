@@ -5,6 +5,8 @@ from itertools import product
 
 import pytest
 
+from twofoil.abelian import successive_digits
+
 import twofoil as tw
 
 
@@ -17,7 +19,7 @@ import twofoil as tw
     (12, [[6, 2, 1], [0, 4, 0]], [7, 4], [0, 1, 2]),
 ])
 def test_digits_against_prefix_projections(q, matrix, rhs, order):
-    spec = tw.successive_digits(matrix, rhs, order, q)
+    spec = successive_digits(matrix, rhs, order, q)
     solutions = [
         x for x in product(range(q), repeat=len(order))
         if all((sum(a * b for a, b in zip(row, x)) - r) % q == 0
@@ -45,20 +47,20 @@ def test_digits_against_prefix_projections(q, matrix, rhs, order):
 
 
 def test_digit_boundaries():
-    assert tw.successive_digits([]).code_size == 1
-    assert tw.successive_digits([[]], [1], modulus=4).code_size == 0
+    assert successive_digits([]).code_size == 1
+    assert successive_digits([[]], [1], modulus=4).code_size == 0
     for kwargs in ({"modulus": 0}, {"modulus": 1}, {"modulus": 2.0},
                    {"rhs": []}, {"order": [1, 1]}):
         with pytest.raises(ValueError):
-            tw.successive_digits([[1, 2]], **kwargs)
+            successive_digits([[1, 2]], **kwargs)
     with pytest.raises(ValueError, match="equal length"):
-        tw.successive_digits([[1], [2, 3]])
+        successive_digits([[1], [2, 3]])
 
 
 @pytest.mark.parametrize("width", [8, 16, 64])
 def test_unsigned_wraparound(width):
     q = 1 << width
-    spec = tw.successive_digits([[1, -3]], [q + 7], modulus=q)
+    spec = successive_digits([[1, -3]], [q + 7], modulus=q)
     assert spec.digit_sizes == (q, 1)
     _, coeffs, rhs = spec.forced_rules[1]
     assert (-3 * rhs - 7) % q == 0
@@ -142,7 +144,6 @@ def test_zero_weight_forced_choice_pruned_before_consumer():
 
     assert tw.dist(model) == {}
     assert tw.prob(model, exact=True) == 0
-    assert tw.solve(model) is None
 
 
 def test_guard_fixed_point_and_prior():

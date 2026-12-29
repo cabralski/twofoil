@@ -40,8 +40,6 @@ def test_named_projections_and_conditioning():
     assert tw.joint(prog, "blue") == {(i,): 1 / 6 for i in range(1, 7)}
     assert tw.joint(prog, []) == {(): 1.0}
     assert tw.marginals(prog) == {"red": tw.dist(prog), "blue": tw.dist(prog)}
-    assert len(list(tw.solutions(prog))) == 6
-    assert sum(tw.solve(prog).values()) == 7
 
 
 def test_asymmetric_joint_and_unnamed_variables():
@@ -51,7 +49,6 @@ def test_asymmetric_joint_and_unnamed_variables():
 
     assert tw.joint(model, ["choice_1", "letter"], exact=True)[1, "a"] == Fraction(7, 20)
     assert tw.marginals(model, exact=True)["choice_1"][1] == Fraction(7, 10)
-    assert set(tw.solve(model)) == {"letter", "choice_1"}
 
 
 def test_many_marginals_without_building_joint():
@@ -59,32 +56,6 @@ def test_many_marginals_without_building_joint():
         return [tw.flip() for _ in range(128)]
 
     assert tw.marginals(model) == {f"choice_{i}": {0: 0.5, 1: 0.5} for i in range(128)}
-    assert len(list(tw.solutions(model, limit=2))) == 2
-
-
-def test_lazy_enumeration_does_not_visit_later_values():
-    def model():
-        x = tw.choose(range(100), name="x")
-        tw.require(tw.table(lambda i: 1 // (2 - i), x) >= 0)
-
-    assert list(tw.solutions(model, limit=2)) == [{"x": 0}, {"x": 1}]
-    assert list(tw.solutions(model, limit=0)) == []
-
-
-def test_search_reuses_unsatisfiable_suffixes():
-    calls = []
-
-    def reject(x):
-        calls.append(x)
-        return False
-
-    def model():
-        for _ in range(12):
-            tw.choose(range(2))
-        tw.require(tw.table(reject, tw.choose(range(2))))
-
-    assert tw.solve(model) is None
-    assert sorted(calls) == [0, 1]
 
 
 def test_duplicate_outcomes_and_zero_mass():
@@ -93,13 +64,10 @@ def test_duplicate_outcomes_and_zero_mass():
         tw.weight(x != 4)
         return x
 
-    assert list(tw.solutions(model)) == [{"choice_0": 1}, {"choice_0": 3}]
     assert tw.marginals(model)["choice_0"] == {1: 0.75, 3: 0.25}
-    assert tw.maximize(model).value == 3
-    assert tw.minimize(model).value == 1
 
 
-def test_optimize_every_variable_without_rescaling_score():
+def test_best_expectimax_with_decisions_and_weights():
     def model():
         x = tw.choose(range(3), weights=(10, 1, 2), name="x")
         y = tw.decide(range(4), mode="min", name="y")
@@ -107,9 +75,6 @@ def test_optimize_every_variable_without_rescaling_score():
         tw.weight(2)
         return 2 * x + y - 1
 
-    assert tw.maximize(model) == tw.Optimum(Fraction(4), {"x": 2, "y": 1})
-    assert tw.minimize(model) == tw.Optimum(Fraction(-1), {"x": 0, "y": 0})
-    assert len(list(tw.solutions(model))) == 9
     assert tw.best(model).value == Fraction(-6, 13)
     for query in (tw.dist, tw.joint, tw.marginals):
         with pytest.raises(TypeError, match="decide"):
@@ -120,27 +85,23 @@ def test_constant_program():
     def model():
         return 42
 
-    assert tw.solve(model) == {}
     assert tw.marginals(model) == {}
     assert tw.joint(model) == {(): 1}
-    assert tw.maximize(model) == tw.Optimum(Fraction(42), {})
     assert tw.entropy(model) == tw.variance(model) == 0
     assert tw.quantile(model, 0) == 42
 
 
 def test_impossible():
-    assert tw.solve(impossible) is None
-    assert not list(tw.solutions(impossible))
     for query in (tw.dist, tw.joint, tw.marginals, tw.cdf):
         assert query(impossible) == {}
-    for query in (tw.expect, tw.variance, tw.entropy, tw.minimize, tw.maximize, tw.sample):
+    for query in (tw.expect, tw.variance, tw.entropy, tw.sample):
         with pytest.raises(ValueError):
             query(impossible)
     with pytest.raises(ValueError):
         tw.quantile(impossible, 0.5)
 
 
-@pytest.mark.parametrize("query", [tw.solve, tw.joint, tw.marginals, tw.minimize, tw.maximize])
+@pytest.mark.parametrize("query", [tw.joint, tw.marginals])
 def test_ambiguous_names(query):
     with pytest.raises(ValueError, match="Duplicate"):
         query(lambda: tw.flip(name="x") + tw.flip(name="x"))
@@ -154,8 +115,6 @@ def test_invalid_projection(names):
 
 @pytest.mark.parametrize("bad", [-1, 0.5, True])
 def test_invalid_size(bad):
-    with pytest.raises(ValueError):
-        list(tw.solutions(two_dice, limit=bad))
     with pytest.raises(ValueError):
         tw.sample(two_dice, bad)
 
@@ -195,5 +154,5 @@ def test_explain_reports_plans_without_evaluating_tables():
         tw.explain(model, query="unknown")
     with pytest.raises(ValueError, match="output"):
         tw.explain(lambda: None, query="dist")
-    for query in ("sample", "marginals", "solve", "minimize", "maximize"):
+    for query in ("sample", "marginals"):
         assert query in tw.explain(model, query=query)

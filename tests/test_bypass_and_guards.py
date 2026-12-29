@@ -255,11 +255,6 @@ def test_preflight_unconstrained_guard_and_dfs_solve():
     assert len(err.bottleneck_vars) > 0
     assert "b1" in err.bottleneck_vars
 
-    # DFS backtracking via solve()/solutions() does NOT build a frontier table!
-    sol = tw.solve(wide_unconstrained)
-    assert sol is not None and len(sol) == 30
-    assert "Warning:" not in tw.explain(wide_unconstrained, query="solve")
-
 
 def test_preflight_guard_does_not_false_positive_on_tightly_constrained_model():
     # 30 variables, each immediately constrained to 0 (non-abelian inequality so
@@ -306,8 +301,6 @@ def test_runtime_frontier_guard_across_queries_and_memory_budget():
         lambda: tw.marginals(moderate, max_frontier_states=30),
         lambda: tw.sample(moderate, n=2, seed=0, max_frontier_states=30),
         lambda: tw.gf(moderate, max_frontier_states=30),
-        lambda: tw.minimize(moderate, max_frontier_states=30),
-        lambda: tw.maximize(moderate, max_frontier_states=30),
         lambda: tw.expect(moderate, max_frontier_states=30),
     ):
         with pytest.raises(tw.FrontierTooWideError) as exc_info:
@@ -346,7 +339,7 @@ def test_runtime_frontier_guard_across_queries_and_memory_budget():
         tw.dist(moderate, memory_budget_mb=0.005)
 
 
-def test_explain_reports_perimeter_bound_and_validates_guard_args():
+def test_explain_and_validates_guard_args():
     def coupled():
         xs = [tw.choose(range(3), name=f"v{i}") for i in range(6)]
         for i in range(5):
@@ -355,7 +348,7 @@ def test_explain_reports_perimeter_bound_and_validates_guard_args():
         return sum(xs)
 
     report = tw.explain(coupled)
-    assert "ATG perimeter bound:" in report
+    assert "Peak live variables:" in report
 
     for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="max_frontier_states"):

@@ -206,17 +206,8 @@ def _check_queries(prog):
     assert tw.prob(prog, exact=True) == Fraction(total, prior)
     if prog.output_nid is not None:
         assert tw.dist(prog, exact=True) == _normalize(outputs)
-    if outputs and isinstance(next(iter(outputs)), int):
-        for optimize, extreme in ((tw.minimize, min), (tw.maximize, max)):
-            result = optimize(prog)
-            assert result.value == extreme(outputs)
-            assert set(result.assignment) == set(names)
-            witness = tuple(result.assignment[name] for name in names)
-            assert scores[witness] == result.value
 
     assert tw.joint(prog, exact=True) == _normalize(joint)
-    solutions = [tuple(s[name] for name in names) for s in tw.solutions(prog)]
-    assert Counter(solutions) == Counter(joint.keys())
     marginals = {name: Counter() for name in names} if joint else {}
     for values, mass in joint.items():
         for name, value in zip(names, values):

@@ -16,10 +16,10 @@ python examples/01_astronomical_dice_and_expectimax.py
 | [03_golay_code_and_spn_crypto.py](03_golay_code_and_spn_crypto.py) | Extended Binary Golay $[24, 12, 8]$ exact weight enumerator $W(z)$ + 3-round SPN differential spectrum | $2^{24}$ code ambient | ATG Lemma A.4 abelian elimination (12/24 vars eliminated!) + Theorem A.1 cut rank |
 | [04_catalan_motzkin_and_partitions.py](04_catalan_motzkin_and_partitions.py) | Length-40 Dyck/Narayana GF ($C_{20}$), length-30 Motzkin ($M_{30}$), US coin-change GF | $3^{30} \approx 2.06 \times 10^{14}$ | Liveness frontier-DP + multivariate polynomial semiring + CRT |
 | [05_dna_construct_design.py](05_dna_construct_design.py) | 48-bp DNA construct: start/stop regex + 7 forbidden motifs + exact 50% GC | $4^{48} \approx 7.9 \times 10^{28}$ | Single Aho-Corasick multi-motif DFA + CRT + exact uniform sampling |
-| [06_grid_network_reliability.py](06_grid_network_reliability.py) | $4\times 6$ grid network exact $s$-$t$ reliability & link-upgrade sensitivity + spanning-tree capacity | $2^{38} \approx 2.75 \times 10^{11}$ | Streaming frontier component partitions + ATG Appendix B logistic-matroid bound |
-| [07_dp_and_side_channel_audit.py](07_dp_and_side_channel_audit.py) | Exact `uint8` wrap-around DP audit, biased Boolean masking side-channel leakage & Theorem 2.1 budgets | Exact joint distributions | Exact `leakage()` QIF + ATG Theorem 2.1 two-error rank bound |
+| [06_grid_network_reliability.py](06_grid_network_reliability.py) | $4\times 6$ grid network exact $s$-$t$ reliability & link-upgrade sensitivity + $10\times 10$ spanning trees | $2^{38}$ to $2^{180}$ | Streaming frontier component partitions + Kirchhoff Matrix-Tree |
+| [07_dp_and_side_channel_audit.py](07_dp_and_side_channel_audit.py) | Exact `uint8` wrap-around DP audit & biased Boolean masking side-channel leakage | Exact joint distributions | Exact `leakage()` QIF (Shannon + min-entropy) |
 | [08_nested_paths.py](08_nested_paths.py) | Branching routes, guarded walks and adaptive purchases | $4^{127}$, $15^{80}$, $27^{16}$ | Tree contraction, reusable transitions and exact expectimax |
-| [09_native_frontier.py](09_native_frontier.py) | Compare Python and optional Rust on a modular walk | $6^{40}$ | Identical trace order, exact result check and separate Linux peak RSS measurement |
+| [10_composable_models_and_algebra.py](10_composable_models_and_algebra.py) | Composable `@tw.model`, `Distribution`, structured `dict` outputs, `@tw.lift`, and symbolic algebra on $25\text{d}6$ | $6^{25} \approx 2.8 \times 10^{19}$ | Symbolic `.given()` / `.select()` / `.chance()` / `.expect()` without joint materialization |
 
 ## Nested paths benchmark
 

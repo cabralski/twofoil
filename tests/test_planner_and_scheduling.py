@@ -13,9 +13,6 @@ from twofoil.compiler import _estimate_all_node_bits, _simulate_peak_live, compi
 from twofoil.engine import ExecutionStats, run_forward
 from twofoil.geometry import (
     _cut_profile,
-    embed_hypergraph_2d,
-    gaussian_sweep_orders,
-    geometric_sweep_order,
     greedy_frontier_order,
     log2_sum_exp2,
     min_fill_order,
@@ -35,14 +32,6 @@ def test_geometry_orderings_scale_to_large_graphs():
     n = 1500
     nodes = list(range(n))
     edges = [((i, i + 1), 1.0) for i in range(n - 1)]
-
-    pos = embed_hypergraph_2d(nodes, edges)
-    assert len(pos) == n
-    assert all(math.isfinite(x) and math.isfinite(y) for x, y in pos.values())
-
-    sw = geometric_sweep_order(nodes, edges)
-    assert sorted(sw.order) == nodes
-    assert sw.peak_cut_bits <= 2.0 + 1e-9
 
     gf = greedy_frontier_order(nodes, edges)
     assert sorted(gf) == nodes
@@ -71,7 +60,6 @@ def test_planner_handles_more_than_120_variables_scrambled_chain():
     assert p_off.peak_live_vars >= 40
     assert p_on.peak_live_vars <= 4
     assert p_on.peak_cut_bits <= 5.0
-    assert p_on.perimeter_lower_bound > 0.0
     # Independent sets on a path of n vertices = F_{n+2}.
     assert tw.count(prog) == _fib(n + 2)
 
@@ -496,11 +484,6 @@ def test_execution_stats_across_queries_and_backends():
     s0, s0_stats = tw.sample(dice_sum, n=0, return_stats=True)
     assert s0 == [] and s0_stats.peak_frontier_states == 0
 
-    mn_val, mn_stats = tw.minimize(dice_sum, return_stats=True)
-    assert mn_val == tw.minimize(dice_sum) and mn_stats.query == "minimize"
-    mx_val, mx_stats = tw.maximize(dice_sum, return_stats=True)
-    assert mx_val == tw.maximize(dice_sum) and mx_stats.query == "maximize"
-
     # Forest backend stats
     def forest_chain():
         xs = [tw.choose((0, 1), name=f"x{i}") for i in range(6)]
@@ -580,21 +563,6 @@ def test_execution_stats_across_queries_and_backends():
     assert st_on.total_expanded_states < st_off.total_expanded_states
 
 
-def test_gaussian_sweep_orders_basic():
-    nodes = list(range(20))
-    edges = [((i, i + 1), 1.0) for i in range(19)]
-    orders = gaussian_sweep_orders(nodes, edges, trials=16, radius=3, seed=0)
-    assert len(orders) >= 2
-    assert all(sorted(o) == nodes for o in orders)
-    best_peak = min(_cut_profile(o, edges)[0] for o in orders)
-    assert best_peak <= 2.0 + 1e-9
-
-    with pytest.raises(ValueError, match="trials"):
-        gaussian_sweep_orders(nodes, edges, trials=0)
-    with pytest.raises(ValueError, match="radius"):
-        gaussian_sweep_orders(nodes, edges, radius=0)
-
-
 def _naive_frontier_widths(edges, terminals=()):
     term_set = set(terminals or ())
     last_touch = {}
@@ -635,8 +603,8 @@ def test_graph_score_edge_order_and_planners():
     assert sc_shuf.peak_active_vertices >= 18
 
     # Every planner preserves exact edge multiset & orientation, and reduces frontier width
-    for planner in ("greedy", "geometric", "gaussian", "refine", "auto"):
-        ordered = tw.graph.order_edges(shuffled, terminals=(src, dst), planner=planner, trials=32, seed=0)
+    for planner in ("greedy", "refine", "auto"):
+        ordered = tw.graph.order_edges(shuffled, terminals=(src, dst), planner=planner)
         assert len(ordered) == len(shuffled)
         assert sorted(ordered) == sorted(shuffled)
         sc = tw.graph.score_edge_order(ordered, terminals=(src, dst))
@@ -644,13 +612,13 @@ def test_graph_score_edge_order_and_planners():
         assert sc.cost_key < sc_shuf.cost_key
 
     # Auto matches or beats hand-crafted column sweep on 4x6 grid!
-    auto_edges = tw.graph.order_edges(shuffled, terminals=(src, dst), planner="auto", trials=64, seed=0)
+    auto_edges = tw.graph.order_edges(shuffled, terminals=(src, dst), planner="auto")
     sc_auto = tw.graph.score_edge_order(auto_edges, terminals=(src, dst))
     assert sc_auto.peak_active_vertices <= sc_col.peak_active_vertices
     assert sc_auto.cost_key <= sc_col.cost_key
 
-    # Deterministic given seed
-    auto_edges_2 = tw.graph.order_edges(shuffled, terminals=(src, dst), planner="auto", trials=64, seed=0)
+    # Deterministic
+    auto_edges_2 = tw.graph.order_edges(shuffled, terminals=(src, dst), planner="auto")
     assert auto_edges == auto_edges_2
 
     # Exact s-t reliability matches hand-crafted column sweep bit-for-bit!
@@ -681,8 +649,6 @@ def test_graph_score_edge_order_and_planners():
 
     with pytest.raises(ValueError, match="Unknown planner"):
         tw.graph.order_edges(shuffled, planner="bogus")
-    with pytest.raises(ValueError, match="trials"):
-        tw.graph.order_edges(shuffled, trials=0)
 
 
 @pytest.mark.parametrize("seed", range(25))
@@ -719,7 +685,7 @@ def test_require_connected_and_order_edges_match_bruteforce(seed):
         if dst in seen:
             expected += w
 
-    for es in (edges, tw.graph.order_edges(edges, terminals=(src, dst), trials=16, seed=seed)):
+    for es in (edges, tw.graph.order_edges(edges, terminals=(src, dst))):
         def prog(edge_seq=es):
             active = tw.graph.edge_choices(edge_seq, probs=probs)
             tw.graph.require_connected(edge_seq, active, src=src, dst=dst)

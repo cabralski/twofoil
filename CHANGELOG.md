@@ -5,6 +5,54 @@ this file. Open roadmap items live in [`TODO.md`](TODO.md).
 
 ## [Unreleased]
 
+### Architecture Refocus & Scope-Creep Removal
+- **Refocused Twofoil as a pure-Python exact frontier-DP compiler (~33.7k → 13.9k Python LOC including the new modeling layer; 3.9k → 0 Rust LOC):**
+  Eliminated four competing library categories so Twofoil has a clear, non-overlapping identity alongside OR-Tools/Gurobi (constraint/MILP solvers) and PyMC/NumPyro (approximate inference):
+  - **Removed constraint-solver features & CSP preprocessing:** removed `solve()`, `solutions()`, `minimize()`, `maximize()`, `Optimum`, and `src/twofoil/preprocess.py` (AC-3 / unit propagation / equivalence merging).
+  - **Removed approximate inference & tensor-train backends:** removed `src/twofoil/approx.py` (MPS, RB-IS, RB-SMC, Collapsed Gibbs), SVD cut truncation in `engine.py`, and `approx_count` / `approx_prob` / `approx_dist`.
+  - **Removed knowledge compilation:** removed `src/twofoil/kc.py` (`compile_circuit`, `CompiledCircuit`, `backend="circuit"`) and `MTBDD` from `compress.py`.
+  - **Removed redundant tensor-contraction backends & slicing:** removed `tensor.py`, `decomposition.py`, `factors.py`, `treecompiler.py`, `treeengine.py`, `FactoredFrontier` (moving Hopcroft DFA minimization into `regex.py`), and index slicing from `engine.py`.
+  - **Removed optional Rust crate & academic planner tournament:** removed `rust/`, `native.py`, `optimizer.py`, `gaussian.py`, and 2D spectral/Cauchy–Crofton/matroid research utilities in `geometry.py`, replacing the 9-planner × 7-backend tournament with fast sub-millisecond `trace` / `greedy` / `rcm` (Reverse Cuthill–McKee) / `min_fill` frontier ordering.
+  - **Trimmed `twofoil.__init__` public namespace:** reduced top-level exports from 165+ internal symbols to ~60 focused modeling primitives, exact query verbs, result types, and domain submodules (`grid`, `bits`, `regex`, `graph`).
+  - **Retained core differentiators:** exact frontier DP, abelian coset elimination (`abelian.py`), NTT/WHT + tiered Proth-prime CRT (`ntt.py`), treewidth-1 forest BP (`forest.py`), Kirchhoff Matrix-Tree spanning-tree fastpath (`graph.py`), Hopcroft-minimized regex/Aho-Corasick DFAs (`regex.py`), exact expectimax (`best()`), exact QIF (`leakage()`), and the composable `@tw.model` / `Distribution` modeling interface.
+
+### Core Modeling & Query Experience (§4.1)
+- **First-class `Distribution` & structured `dict` outputs (`src/twofoil/distribution.py`, `ir.py`, `engine.py`, `preprocess.py`, `queries.py`, `kc.py`):**
+  `dist()`, `joint()`, `marginals()` entries, and `CompiledCircuit.dist()` now return
+  a `Mapping`-compatible `Distribution` object (preserving `d[x]`, `.items()`,
+  `.values()`, `dict(d)`, and `==` with plain `dict`s) offering summary statistics
+  (`.mean()`, `.variance()`, `.std()`, `.median()`, `.mode()`, `.quantile(q)`,
+  `.entropy()`, `.support()`), event/tail queries (`.at_least()`, `.at_most()`,
+  `.between()`, `.cdf()`, `.chance()`, `.expect()`, `.top()`), transforms
+  (`.map()`, `.given()`), zero-dependency ASCII bar-chart `__str__()`, and
+  notebook `_repr_html_()` inline SVG views. Extended `_extract_output()`,
+  `_reconstruct_output()`, and preprocessing to support nested `dict` return
+  values across `dist()` (via immutable hashable `FrozenDict` keys with automatic
+  plain-`dict` lookup freezing), `sample()`, and `best()`.
+- **Composable, lazily-compiled `@tw.model` & `Model` (`src/twofoil/model.py`):**
+  Added `@tw.model` / `Model` while keeping the functional API fully intact and
+  interoperable. Outside a trace, calling a `@tw.model` function returns a reusable
+  `Model` with lazy tracing, shared `CompiledPlan` caching across compatible
+  queries, exact-by-default (`Fraction`) query methods, and explicit separation of
+  unweighted satisfying-assignment count (`.count()`) from unnormalized weighted
+  path mass (`.mass()` / `tw.mass()`). Inside an active trace, calling a `@tw.model`
+  function or instantiated `Model` inlines its symbolic computation directly.
+- **Symbolic query algebra (`.given()`, `.select()`, `.chance()`, `.expect()`):**
+  Implemented `Model.given(pred)`, `Model.select(fn)`, `Model.chance(pred)` /
+  `tw.chance(prog, pred)`, and `Model.expect(fn)` / `tw.expect(prog, fn)` directly
+  on the symbolic SSA IR (`ProgramBuilder.from_traced()` + `rebuild_symbolic_output()`),
+  keeping `chance()` ($P(\text{pred}(\text{out}) \mid \text{constraints})$) distinct
+  from `prob()` (constraint-satisfaction probability) and avoiding joint-distribution
+  materialization on huge spaces (e.g., $6^{25}$ dice pools).
+- **Ergonomic modeling primitives & `@tw.lift` (`src/twofoil/ir.py`):**
+  Added exact-by-default random-variable helpers (`tw.die`, `tw.randint`,
+  `tw.categorical`, `tw.iid`, and rational shorthand `tw.flip(1, 3)`), everyday
+  symbolic/concrete ops (`tw.case`, `tw.switch`, `tw.minimum`, `tw.maximum`,
+  `tw.abs` / `abs(expr)`, `tw.clip`, `tw.all`, `tw.any`, `tw.isin`, `tw.between`,
+  `tw.implies`, and matching `Expr` methods), and `@tw.lift` (with optional
+  `domain_size` / `domain_bits` hints) wrapping `tw.table()`. Added runnable
+  example [`examples/10_composable_models_and_algebra.py`](examples/10_composable_models_and_algebra.py).
+
 ### Compilation Targets, Opt-In Approximate Modes & Honest Benchmarking — Phase 4
 - **Knowledge-compilation backend (`src/twofoil/kc.py`, `backend="circuit"`):**
   Added `compile_circuit()`, `CompiledCircuit`, `CircuitNode`, `CircuitStats`,

@@ -101,23 +101,6 @@ def run_side_channel_masking_audit() -> None:
         )
 
 
-def run_atg_precision_budget() -> None:
-    """ATG Section 2, Theorem 2.1: guaranteed rank lower bound under two simultaneous errors."""
-    print("\n=== 7C. ATG Theorem 2.1: Two-Error Tensor Rank Lower Bound (cut rank r = 1024) ===")
-    print(f"  {'eps':>6s} | {'frac b':>6s} | {'mod q':>6s} | {'guaranteed R >= ':>16s} | {'% of r preserved':>16s}")
-    print("  " + "-" * 62)
-    for eps, b, q in [
-        (0.00, 0, 64),
-        (0.05, 8, 64),
-        (0.10, 16, 64),
-        (0.10, 16, 128),
-        (0.25, 8, 64),
-    ]:
-        lb = tw.rank_lower_bound(1024, eps=eps, frac_bits=b, mod_bits=q)
-        print(f"  {eps:6.2f} | {b:6d} | {q:6d} | {lb:16.2f} | {100.0 * lb / 1024:15.1f}%")
-
-
 if __name__ == "__main__":
     run_dp_wraparound_audit()
     run_side_channel_masking_audit()
-    run_atg_precision_budget()
