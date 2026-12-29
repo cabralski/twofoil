@@ -11,6 +11,7 @@ Demonstrates:
 
 from __future__ import annotations
 
+import random
 import time
 from fractions import Fraction
 
@@ -45,28 +46,39 @@ def run_grid_reliability() -> None:
         )
         base_probs[e] = Fraction(9, 10) if is_border else Fraction(4, 5)
 
-    def reliability_prog(probs_map):
+    def reliability_prog(edge_list, probs_map):
         def prog():
-            active = tw.graph.edge_choices(edges, probs=probs_map)
-            tw.graph.require_connected(edges, active, src=src, dst=dst)
+            active = tw.graph.edge_choices(edge_list, probs=probs_map)
+            tw.graph.require_connected(edge_list, active, src=src, dst=dst)
         return prog
 
+    # Automatic pre-trace edge ordering from a scrambled edge list!
+    scrambled = list(edges)
+    random.Random(42).shuffle(scrambled)
+    t_ord0 = time.perf_counter()
+    auto_edges = tw.graph.order_edges(scrambled, terminals=(src, dst), planner="auto", trials=64, seed=0)
+    t_ord = time.perf_counter() - t_ord0
+    sc_shuf = tw.graph.score_edge_order(scrambled, terminals=(src, dst))
+    sc_auto = tw.graph.score_edge_order(auto_edges, terminals=(src, dst))
+
     t0 = time.perf_counter()
-    p_base = tw.prob(reliability_prog(base_probs), exact=True)
+    p_base, stats = tw.prob(reliability_prog(auto_edges, base_probs), exact=True, return_stats=True)
     t_base = time.perf_counter() - t0
 
     # What if we upgrade one critical corner-exit link ((0,0) -> (0,1)) from 9/10 to 99/100?
     upgraded_corner = dict(base_probs)
     upgraded_corner[((0, 0), (0, 1))] = Fraction(99, 100)
-    p_up_corner = tw.prob(reliability_prog(upgraded_corner), exact=True)
+    p_up_corner = tw.prob(reliability_prog(auto_edges, upgraded_corner), exact=True)
 
     # Versus upgrading one interior bridge ((1,2) -> (1,3)) from 4/5 to 99/100?
     upgraded_mid = dict(base_probs)
     upgraded_mid[((1, 2), (1, 3))] = Fraction(99, 100)
-    p_up_mid = tw.prob(reliability_prog(upgraded_mid), exact=True)
+    p_up_mid = tw.prob(reliability_prog(auto_edges, upgraded_mid), exact=True)
 
     print(f"=== 6A. Exact {rows}x{cols} Grid Network Reliability (2^{len(edges)} = {2**len(edges):,} states!) ===")
-    print(f"  Baseline exact s-t reliability:  {float(p_base):.8f}  (computed in {t_base * 1000:.1f} ms)")
+    print(f"  Scrambled frontier width:        {sc_shuf.peak_active_vertices} vertices (Bell bound {sc_shuf.peak_bell_bits:.1f} bits)")
+    print(f"  Auto-ordered frontier width:     {sc_auto.peak_active_vertices} vertices (Bell bound {sc_auto.peak_bell_bits:.2f} bits, ordered in {t_ord * 1000:.1f} ms)")
+    print(f"  Baseline exact s-t reliability:  {float(p_base):.8f}  (computed in {t_base * 1000:.1f} ms, peak {stats.peak_frontier_states} actual states)")
     print(f"  Exact rational denominator bits: {p_base.denominator.bit_length()} bits")
     print(f"  Upgrade corner link (0,0)-(0,1): +{float(p_up_corner - p_base)*100:.4f}%  (-> {float(p_up_corner):.8f})")
     print(f"  Upgrade interior    (1,2)-(1,3): +{float(p_up_mid - p_base)*100:.4f}%  (-> {float(p_up_mid):.8f})")

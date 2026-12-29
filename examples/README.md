@@ -19,6 +19,7 @@ python examples/01_astronomical_dice_and_expectimax.py
 | [06_grid_network_reliability.py](06_grid_network_reliability.py) | $4\times 6$ grid network exact $s$-$t$ reliability & link-upgrade sensitivity + spanning-tree capacity | $2^{38} \approx 2.75 \times 10^{11}$ | Streaming frontier component partitions + ATG Appendix B logistic-matroid bound |
 | [07_dp_and_side_channel_audit.py](07_dp_and_side_channel_audit.py) | Exact `uint8` wrap-around DP audit, biased Boolean masking side-channel leakage & Theorem 2.1 budgets | Exact joint distributions | Exact `leakage()` QIF + ATG Theorem 2.1 two-error rank bound |
 | [08_nested_paths.py](08_nested_paths.py) | Branching routes, guarded walks and adaptive purchases | $4^{127}$, $15^{80}$, $27^{16}$ | Tree contraction, reusable transitions and exact expectimax |
+| [09_native_frontier.py](09_native_frontier.py) | Compare Python and optional Rust on a modular walk | $6^{40}$ | Identical trace order, exact result check and separate Linux peak RSS measurement |
 
 ## Nested paths benchmark
 

@@ -35,6 +35,9 @@ project in editable mode with the `dev` extra from `pyproject.toml`.
 
 Read the affected code and its callers before editing. For public API
 changes, update exports, docstrings, the README and a runnable example or test.
+For notable engineering, performance, or user-visible changes, update
+`CHANGELOG.md` (under `## [Unreleased]`) and mark or record completed items in
+`TODO.md`.
 
 ## Preserve the mathematics
 

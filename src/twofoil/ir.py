@@ -32,6 +32,17 @@ _PURE_CSE_OPS = frozenset({
 })
 
 
+@dataclass(frozen=True)
+class GraphConstraintSpec:
+    """Structural annotation for graph connectivity / spanning-tree constraints."""
+
+    kind: str  # "st_connected" or "spanning_tree"
+    edges: tuple[tuple[Any, Any], ...]
+    edge_nids: tuple[int, ...]
+    terminals: tuple[Any, ...] = ()
+    require_nids: tuple[int, ...] = ()
+
+
 class ProgramBuilder:
     """Active tracing context that records `choose`, `decide`, `require`, `weight`, `observe`."""
 
@@ -41,6 +52,7 @@ class ProgramBuilder:
         self.weights: list[int] = []
         self.observations: list[int] = []
         self.outputs: list[int] = []
+        self.graph_constraints: list[GraphConstraintSpec] = []
         self._const_cache: dict[tuple[type, Any], int] = {}
         self._op_cache: dict[tuple[str, tuple[int, ...]], int] = {}
         self._cond_stack: list[int] = []
@@ -114,6 +126,10 @@ class ProgramBuilder:
         e = self.const(val)
         self.observations.append(e.nid)
         return e
+
+    def add_graph_constraint(self, spec: GraphConstraintSpec) -> None:
+        if not self._cond_stack:
+            self.graph_constraints.append(spec)
 
 
 _ACTIVE_BUILDER: contextvars.ContextVar[ProgramBuilder | None] = contextvars.ContextVar(
@@ -410,6 +426,7 @@ class TracedProgram:
     output_nid: int | None
     output_structure: Any  # preserves nested tuple/list structure of return value
     name: str = "<program>"
+    graph_constraints: tuple[GraphConstraintSpec, ...] = ()
 
 
 def _extract_output(builder: ProgramBuilder, obj: Any) -> tuple[int | None, Any]:
@@ -451,4 +468,5 @@ def trace(fn: Callable[[], Any] | TracedProgram) -> TracedProgram:
         output_nid=out_nid,
         output_structure=out_struct,
         name=getattr(fn, "__name__", "<program>"),
+        graph_constraints=tuple(builder.graph_constraints),
     )

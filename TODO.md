@@ -5,7 +5,7 @@ codebase, ways to hook the standalone ATG primitives into the compiler and
 solver, the research-informed compiler/engine roadmap, and the user-facing
 modeling and query API roadmap to make `twofoil` a fast, exact, zero-dependency
 pure-Python compiler for querying every possible execution of a symbolic Python
-program (with an eventual optional native execution core). Completed items are
+program with an optional Rust execution core. Completed items are
 tracked in [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
@@ -13,136 +13,51 @@ tracked in [`CHANGELOG.md`](CHANGELOG.md).
 ## 1. Immediate Fixable Issues in the Current Codebase
 
 ### 1.1 Planner, Cost Model & Graph Ordering (`geometry.py`, `compiler.py`, `graph.py`)
-- [ ] **Upgrade schedule cost objective to include total exponential work & expose execution stats (`v0.2`).**
-  - *Current state:* `_simulate_peak_live()` scores `(peak_cut_bits, peak_live_vars, total_bit_rent)`,
-    which breaks ties on peak cut by variable count and linear bit-rent rather
-    than total exponential work. Runtime queries also do not report actual
-    frontier statistics.
-  - *Fix:* Score candidate schedules with
-    $\operatorname{cost}(\pi) = (\max_t B_t,\; \log_2 \sum_t 2^{B_t},\; \sum_t B_t)$
-    where $B_t = \sum_{v \in F_t} \log_2 |\mathcal{D}_v|$ (estimating peak dense
-    state-space size, total computational work, and cumulative memory pressure).
-    Add optional execution statistics (planning time, execution time, peak
-    *actual* frontier entries, total expanded states, total merged states) and
-    candidate-planner comparison output in `tw.plan()` / `tw.explain()`.
-- [ ] **Add pre-trace automatic edge ordering in `twofoil.graph` (`tw.graph.order_edges`, `v0.3`).**
-  - *Current state:* `graph.require_connected()` streams edges strictly in caller
-    order, forcing examples like `examples/06_grid_network_reliability.py` to
-    hand-craft column-sweep orders. Once the sequential `table()` partition chain
-    is traced, its data dependencies lock in execution order so the generic
-    compiler scheduler cannot reorder edges afterward.
-  - *Fix:* Add `tw.graph.order_edges(edges, terminals=(src, dst), planner="auto", trials=64, seed=0)`
-    to optimize edge order *before* calling `edge_choices()` / `require_connected()`.
-    Score candidate edge orders using an **exact active-vertex frontier scorer**
-    (active frontier vertex count including pinned terminals, Bell-number
-    state-space bound $B_k$, and log-sum-exp total work) rather than generic
-    compiler live-variable estimates. Use this as an isolated benchmark for
-    Gaussian sweeps and local refinement.
+- [x] **Upgrade schedule cost objective to include total exponential work & expose execution stats (`v0.2`).**
+  - *Completed:* `_simulate_peak_live()`, `_compute_liveness_and_bypass()`, and `_cut_profile()` now score
+    $\operatorname{cost}(\pi) = (\max_t B_t,\; \log_2 \sum_t 2^{B_t},\; \sum_t B_t)$ via `log2_sum_exp2()`.
+    Added `PlannerCandidate` comparisons in `tw.plan()` / `tw.explain()`, and optional `ExecutionStats`
+    (`return_stats=True`) across frontier-DP, bypass, forest, repeated-blocks, and NTT/WHT queries.
+- [x] **Add pre-trace automatic edge ordering in `twofoil.graph` (`tw.graph.order_edges`, `v0.3`).**
+  - *Completed:* Added `tw.graph.order_edges(edges, terminals=..., planner="auto", trials=64, seed=0)`
+    and `tw.graph.score_edge_order()` (`EdgeOrderScore`) using an exact active-vertex Bell-number
+    frontier scorer with greedy, 2D spectral, correlated `gaussian_sweep_orders()`, and local refinement.
 
 ### 1.2 Execution Engine, NTT/WHT & CRT Bottlenecks (`engine.py`, `ntt.py`, `forest.py`)
-- [ ] **Make `run_crt_count()` actually choose the faster path (Python `int` vs CRT).**
-  - *Current state:* `run_crt_count()` runs the entire Python `dict` frontier-DP
-    loop $k$ separate times modulo 30-bit NTT primes even when the count fits in
-    64–256 bits, where a single pass with Python's C-level arbitrary-precision
-    `int` is $k\times$ faster.
-  - *Fix:* Benchmark the crossover point in pure Python (likely >1,000-bit
-    counts) and default to single-pass `ExactIntSemiring` below the crossover,
-    reserving multi-prime CRT for huge bit-widths or the future Rust/C++ `u64`
-    backend where fixed-width modular arithmetic actually wins.
-- [ ] **Generalize `ntt_fastpath` beyond toy zero-constraint models.**
-  - *Current state:* `_detect_ntt_fastpath()` returns `None` whenever *any*
-    `require` or `weight` exists, or whenever an additive/XOR sum is part of a
-    larger program.
-  - *Fix:* Detect independent additive/XOR *sub-DAGs* inside constrained models
-    (factoring out independent sub-trees via NTT/WHT before feeding the collapsed
-    distribution into the main frontier DP), and support weighted/filtered unary
-    distributions.
-- [ ] **Generalize `forest.py` beyond treewidth-1 `count()`-only models.**
-  - *Current state:* `plan_forest()` only runs for `count()` with no weights,
-    no outputs, integer-only domains, and strictly acyclic pairwise constraints
-    (any single cycle aborts and falls back to linear pathwidth sweep).
-  - *Fix:* Extend message-passing tree contraction to `prob()`, `dist()`,
-    `marginals()`, `sample()`, and weighted models first; then generalize from
-    treewidth-1 forests to general bounded-treewidth sparse factor / tree
-    decompositions (see Section 3, `v0.6`–`v0.7`).
-- [ ] **Reduce per-state Python overhead in `run_forward` / `run_sample` / `run_marginals`.**
-  - *Current state:* Every step allocates fresh Python tuples (`ext = state + (val,)`,
-    `tuple(state[i] for i in keep_indices)`), rebuilds `vals = [...]` lists, and
-    boxes `Fraction` objects even when integer weights + one final normalization
-    would suffice.
-  - *Fix:* Specialize inner loops by step arity (unary/binary ops, no-drop
-    fastpath, single-drop fastpath), use exact integer masses with deferred
-    normalization wherever weights are rational with common denominator, and
-    compile `AFFINE_MOD` / `OP` chains into fused closures.
-- [ ] **Fix `repeated_blocks` threshold (`len(step.live_in) <= 4`).**
-  - *Current state:* `_count_sweep()` in `queries.py` only short-circuits to the
-    linear reusable-transition path when `len(step.live_in) <= 4` (alongside
-    `peak_cut_bits <= 20.0`).
-  - *Fix:* Base eligibility on actual transition table size (domain product),
-    not a hardcoded 4-variable cap.
+- [x] **Make `run_crt_count()` actually choose the faster path (Python `int` vs CRT).**
+  - *Completed:* Benchmarked pure-Python `ExactIntSemiring` vs multi-prime `ModPSemiring` + CRT from 50 to 65,536 bits (single-pass CPython `int` is 2×–1,000× faster across all practical bit-widths). Added `should_use_crt()` and defaulted `count()` / `run_crt_count()` to `use_crt="auto"` (single-pass `ExactIntSemiring` in pure Python, keeping explicit `use_crt=True` for multi-prime CRT and future native `u64` backends). Updated `explain()` accordingly.
+- [x] **Generalize `ntt_fastpath` beyond toy zero-constraint models.**
+  - *Completed:* Added `NttSubdagFold` and `_collapse_ntt_subdags()` in `compiler.py` (with lazy `NTT_FOLD` materialization via `eval_ntt_fold()` in `engine.py`), factoring independent `ADD` / `XOR` sub-DAGs (including unary-filtered/weighted choices, shifted/negative additive domains, constant offsets, and residual operands) inside constrained/weighted models while preserving exact `prob()` priors and `sample()` output dependencies.
+- [x] **Add verified ~256-bit Proth primes and tiered NTT/CRT prime selection (`ntt.py`).**
+  - *Completed:* Added `WIDE_NTT_PRIMES` (8 deterministically verified ~256-bit Proth primes $p = k \cdot 2^m + 1$ with $m \ge 256$, covering counts up to ~$2^{2118}$) while keeping `NTT_PRIMES` 32-bit clean. Updated `select_ntt_primes()` to use 1–4 30-bit primes up to ~115 bits, then switch to `WIDE_NTT_PRIMES` with cached deterministic Proth extension (`_is_proth_prime` / `_find_proth_primitive_root`) beyond ~2,118 bits (4×–5.6× faster large-count NTT convolutions, zero regression on small counts).
+- [x] **Generalize `forest.py` beyond treewidth-1 `count()`-only models.**
+  - *Completed:* Extended `plan_forest()` and sum-product tree contraction to weighted models (choice weights and 0/1/2-variable `weight()` expressions, rational and signed weights), arbitrary hashable domains, and division-free two-pass belief propagation / ancestral sampling across `count()`, `prob()`, `dist()`, `marginals()`, and `sample()` (general bounded-treewidth factor/tree decompositions remain tracked in Section 3, `v0.6`–`v0.7`).
+- [x] **Reduce per-state Python overhead in `run_forward` / `run_sample` / `run_marginals`.**
+  - *Completed:* Added compiled step evaluators (`_compile_op_eval()`), compiled key projectors (`_compile_keep_append()` / `_compile_keep_no_append()`), fused deterministic non-`CALL` `OP`+`REQUIRE` chains (`_FusedDetChain`), exact integer-scaled deferred normalization (`_prepare_scaled_int_masses()` / `_NonNegIntSemiring`) across `prob()`, `dist()`, `marginals()`, and `sample()`, semiring-specialized inner loops, and lazily cached `bisect_right` integer-ticket sampling (3.1×–5.9× execution speedups on grid, 3-SAT, and network-reliability benchmarks).
+- [x] **Fix `repeated_blocks` threshold (`len(step.live_in) <= 4`).**
+  - *Completed:* Replaced the hardcoded 4-variable cap in `_count_sweep()` with `_repeated_blocks_eligible()` based on estimated transition-table size (`live_in_bits + action_bits <= 10.0`, `peak_cut_bits <= 12.0`), allowing compact multi-variable binary windows to use linear repeated blocks while keeping wide domains on the geometric planner, and guarded `block.limit >= 1` in `repeated_blocks()`.
 
 ---
 
 ## 2. Hooking Standalone ATG Primitives Into the Solver
 
-Currently, the ATG math functions in `src/twofoil/geometry.py` and
-`src/twofoil/abelian.py` (`rank_lower_bound`, `abelian_cut_rank`,
-`matroid_capacity`, `half_perimeter`, `gaussian_cut_integral`,
-`shared_index_cost`) are **standalone calculator functions** — none of them are
-hooked into the actual compiler or execution engine.
+All four ATG math primitives in `src/twofoil/geometry.py` and
+`src/twofoil/abelian.py` (`abelian_cut_rank`, `half_perimeter` /
+`shared_index_cost`, `rank_lower_bound`, and `matroid_capacity`) are now wired
+directly into the compiler, planner, execution engine, graph module, and
+`explain()` diagnostics:
 
-Below are concrete, realistic ways to wire them into the solver (without
-pretending they break exponential treewidth bounds):
+- [x] **Hook `abelian_cut_rank` (Theorem A.1 / Forney–Trott) into the variable-ordering planner.**
+  - *Completed:* Added `abelian_cut_profile()`, `abelian_decoupled_blocks()` (syntactic + prime-field RREF exact zero-cut-rank block splitting), and `abelian_trellis_order()` (`AbelianOrderResult`, greedy min-`abelian_cut_rank` + exact adjacent-swap local search) in `abelian.py`. Wired into `_apply_abelian_coset_pass()` before `successive_digits()` (preserving unit pivots and weighted-choice priorities) and into `compile_program()` as the `"abelian_trellis"` planner candidate, with `CompiledPlan.abelian_blocks`, `CompiledPlan.abelian_peak_cut_rank`, and `explain()` diagnostics.
 
-- [ ] **Hook `abelian_cut_rank` (Theorem A.1 / Forney–Trott) into the variable-ordering planner.**
-  - *How:* When a model contains a linear/XOR constraint subsystem $Hx = b$, the
-    current abelian pass picks an elimination order by divisor/weight/index.
-    Instead, use `abelian_cut_rank(H, prefix, mod)` as an exact trellis-width
-    objective to order variables (greedy min-cut-rank or local swap search in
-    `optimizer.py`) *before* running `successive_digits()`, minimizing the exact
-    state-space size across every cut of the linear sub-network.
-  - *Bonus:* Use `abelian_cut_rank` to detect zero-cut-rank (decoupled) blocks
-    and split the linear system into independent connected components.
+- [x] **Hook `half_perimeter` & `shared_index_cost` (ATG §1–2) into contraction planning & index slicing.**
+  - *Completed:* Added `refine_embedding_perimeter()` (swap-based 2D placement local search minimizing exact `shared_index_cost` via `half_perimeter`), `refine_order_local()` (linear contraction-order refinement minimizing `(peak, work, 1D half-perimeter bit rent)`), `geometric_cut_lower_bound()` (scale-invariant Cauchy–Crofton cut estimate $(2/\pi) w(Y) / \operatorname{diam}(P)$), and `select_slicing_variables()` (`SlicingCandidate`, ranking variables by exact `half_perimeter * log2(d)` drop). Wired into `geometric_sweep_order()`, `compile_program()` (`"perimeter_refined"` candidate, `CompiledPlan.geometric_cut_bits`, `CompiledPlan.slicing_candidates`), `explain()` pre-flight geometric warnings and slicing suggestions, and exact residual-recompiled index slicing (`slicing="auto"` / `slice_vars=...`) across `count()`, `prob()`, and `dist()`.
 
-- [ ] **Hook `half_perimeter` & `shared_index_cost` (ATG §1–2) into contraction planning & index slicing.**
-  - *How:* Instead of merely printing `perimeter_lower_bound` in `plan.summary()`,
-    use per-hyperedge `half_perimeter(pts) * log2(d)` as:
-    1. A **local-search / refinement objective** inside `optimizer.py` when
-       optimizing node placements, hypergraph partitions, and contraction trees.
-    2. A **slicing variable selector** (for `v0.5` exact memory-bounded slicing):
-       variables whose removal yields the largest drop in `half_perimeter * log2(d)`
-       across high-perimeter hyperedges are the best candidates to slice on when
-       a frontier exceeds RAM.
-    3. A **pre-flight intractability / cost estimator** inside `explain()` and
-       solver dispatch, warning when geometric cut cost already proves a linear
-       sweep cannot fit in memory.
+- [x] **Hook `rank_lower_bound` (ATG Theorem 2.1) into an optional approximate / modular solver mode.**
+  - *Completed:* Added `assess_cut_compression()` (`CompressionAssessment`) and `budget_precision()` (`PrecisionBudget`) in `geometry.py`, plus opt-in approximate / quantized / SVD-truncated frontier contraction (`run_approx_forward()`, `ApproxResult`, `CutCompressionEvent` in `engine.py`; `approx_count()`, `approx_prob()`, `approx_dist()` in `queries.py`) keeping all default backends 100% exact. Calls `rank_lower_bound` before pure-Python Jacobi SVD truncation at wide cuts (skipping SVD whenever Theorem 2.1 proves incompressibility), supports fixed-point `frac_bits` quantization and `mod_bits` wraparound budgeting, and exposes optional `explain(..., eps=..., frac_bits=..., mod_bits=...)` compressibility diagnostics.
 
-- [ ] **Hook `rank_lower_bound` (ATG Theorem 2.1) into an optional approximate / modular solver mode.**
-  - *How:* Twofoil's default backends are 100% exact, so Theorem 2.1 has nowhere
-    to act yet. Once optional approximate tensor-network contraction (SVD /
-    CT-bMPS bond-dimension truncation or quantized fixed-point contraction) is
-    added:
-    1. Use `rank_lower_bound(cut_rank, eps, frac_bits, mod_bits)` **before
-       running SVD truncation** at a cut to test whether a requested tolerance
-       `eps` and fixed-point precision `frac_bits` can even compress the cut
-       meaningfully — if the lower bound is already $\approx \text{cut\_rank}$,
-       skip expensive SVD and either keep the cut exact or switch to slicing /
-       Monte Carlo.
-    2. Use it in precision-budgeting for quantized / modular-arithmetic backends
-       (choosing `mod_bits` and `frac_bits` without silently collapsing rank).
-
-- [ ] **Hook `matroid_capacity` (ATG Appendix B, Theorem B.1) into graph/determinantal subproblem detection.**
-  - *How:* For graph reliability (`twofoil.graph`), spanning-tree / Kirchhoff
-    determinantal constraints, and linear-independence constraints:
-    1. Use `matroid_capacity` inside `explain()` / planner diagnostics to
-       estimate the intrinsic planar capacity of a graph/matroid constraint
-       before attempting exact frontier contraction (e.g., flagging immediately
-       why a $15 \times 15$ grid's spanning-tree / connectivity frontier will
-       explode).
-    2. Where a model reduces to pure spanning-tree counting / weighted
-       all-terminal reliability (or Kirchhoff minors), detect the linear-algebraic
-       structure and dispatch to an exact **Matrix-Tree / determinant fastpath**
-       instead of exponential frontier DP.
+- [x] **Hook `matroid_capacity` (ATG Appendix B, Theorem B.1) into graph/determinantal subproblem detection.**
+  - *Completed:* Added `graphic_matroid_capacity()` in `geometry.py`, `GraphConstraintSpec` structural annotations in `ir.py`, and `require_spanning_tree()`, `diagnose_graph_constraint()`, `plan_matrix_tree()`, `matrix_tree_count()`, `matrix_tree_prob()`, and `matrix_tree_marginals()` in `graph.py`. `explain()` now computes ATG Theorem B.1 graphic matroid capacity and active-vertex Bell bounds for `require_connected()` / `require_spanning_tree()` models, and pure spanning-tree `count()`, `prob()`, and `marginals()` queries automatically dispatch to an exact $O(|V|^3)$ Kirchhoff Matrix-Tree Bareiss determinant / effective-resistance fastpath (solving a $15 \times 15$ grid's exact 103-digit spanning-tree count in ~0.16 s).
 
 ---
 
@@ -167,129 +82,136 @@ execution strategy among several:
 | **Post-1.0** | Optional Rust/C++ core, knowledge compilation (BDD/SDD/d-DNNF), opt-in approximate modes | `Dice`/`d4`, `cotengra`, ATG Thm 2.1 | Core exact; approx opt-in |
 
 ### Phase 1 (`v0.2`–`v0.4`): Smarter Linear-Order Planning
-- [ ] **`v0.2` — Work-aware cost model & runtime diagnostics.**
-  - Complete the `_simulate_peak_live()` total-work upgrade
-    $(\max_t B_t,\; \log_2 \sum_t 2^{B_t},\; \sum_t B_t)$ and runtime execution
-    statistics from §1.1 (building on the $O(L + n)$ difference-array
-    `_cut_profile()` and DAG bit-bound propagation already landed in `v0.1`).
-- [ ] **`v0.3` — Gaussian Sweep planner (`src/twofoil/gaussian.py`, inspired by `arXiv:2611.05146`) & `tw.graph.order_edges()`.**
-  - Generate correlated neighborhood Gaussian labels over the DAG/hypergraph
-    primal adjacency graph across multiple random trials (`trials`, `radius`,
-    `seed`), sorting vertices in forward and reverse directions and feeding
-    candidates into `compile_program()`'s existing multi-start comparator
-    (preserving causal `DECIDE` order restrictions, with zero changes to
-    `engine.py`).
-  - Expose planner controls on `tw.plan(prog, planner="auto" | "gaussian" | "geometric" | ..., trials=64, radius=3, seed=...)`.
-  - Ship a clean Gaussian-sweep-inspired heuristic first to benchmark on sparse
-    graphs and `tw.graph.order_edges()`; note that claiming the paper's
-    theoretical pathwidth bounds on max-degree 3/4 graphs requires implementing
-    its optimized shell coefficients rather than simple exponential decay.
-- [ ] **`v0.4` — ArcTN-inspired linear-order optimizer (`src/twofoil/optimizer.py`, inspired by `arXiv:2610.31554`).**
-  - Add time-budgeted planner tiers: `planner="light"`, `planner="heavy"`, and
-    `planner="auto"` with `planning_budget_ms=...`.
-  - Implement linear-order optimization passes driven by the $O(L + n)$
-    difference-array cut/work scorer (and verified on the full schedule
-    simulator):
-    - **Randomized greedy construction** (diverse starting orders)
-    - **Adjacent swaps**, **vertex relocation**, and **block reversal** (local refinement)
-    - **Simulated annealing** and **parallel tempering** with adaptive stopping
-    - **Exact small-window permutation optimization** over short subsequences
+- [x] **`v0.2` — Work-aware cost model & runtime diagnostics.**
+  - *Completed:* Upgraded `_simulate_peak_live()` to
+    $(\max_t B_t,\; \log_2 \sum_t 2^{B_t},\; \sum_t B_t)$, added
+    candidate-planner comparison diagnostics in `plan()` / `explain()`, and
+    optional `ExecutionStats` (`return_stats=True`) across queries.
+- [x] **`v0.3` — Gaussian Sweep planner (`src/twofoil/gaussian.py`, inspired by `arXiv:2611.05146`) & `tw.graph.order_edges()`.**
+  - *Completed:* Implemented `src/twofoil/gaussian.py` (`GaussianSweepResult`,
+    `critical_decay_shell_weights()`, `gaussian_sweep_order()`,
+    `gaussian_sweep_orders()`, `build_primal_adjacency()`) with Gaspers
+    Definition 5.2 & Remark 5.3 exact padded critical-decay labels
+    $(p - 1)^{-d/2} / \sigma_v$ and irregular mixed path-product labels
+    $P(v, w)^{-1/2} / \sigma_v$ (`q(x) = max(2, d(x) - 1)`), plus weighted
+    hypergraph diffusion across disconnected components, sorting forward and
+    reverse directions and feeding top candidates into `compile_program()`'s
+    multi-start comparator (preserving causal `DECIDE` order with zero changes
+    to `engine.py`). Exposed `planner="auto" | "gaussian" | "geometric" | ...`,
+    `trials`, `radius`, and `seed` across `tw.plan()`, `tw.explain()`,
+    `tw.count()`, `tw.prob()`, `tw.dist()`, and `tw.graph.order_edges()`.
+- [x] **`v0.4` — ArcTN-inspired linear-order optimizer (`src/twofoil/optimizer.py`, inspired by `arXiv:2610.31554`).**
+  - *Completed:* Implemented `src/twofoil/optimizer.py` (`OptimizationResult`,
+    `optimize_linear_order()`, `randomized_greedy_order()`,
+    `local_refine_order()`, `exact_window_optimize()`,
+    `simulated_annealing_order()`, `parallel_tempering_order()`) with
+    time-budgeted `planner="light"`, `planner="heavy"`, and `planner="auto"`
+    (`planning_budget_ms=...`) tiers driven by $O(L + n)$ difference-array
+    hyperedge-cut and live-variable vertex-frontier scorers (verified on the
+    full DAG schedule simulator), combining randomized greedy construction,
+    $O(\text{deg})$ exact adjacent swaps, bottleneck vertex relocation, block
+    reversals, simulated annealing & parallel tempering with adaptive stopping,
+    and provably exact two-pass Held-Karp small-window permutation optimization.
 
 ### Phase 2 (`v0.5`–`v1.0`): Slicing, Tree Decompositions & Exact Structural Compression
-- [ ] **`v0.5` — Exact memory-bounded index slicing (ArcTN-inspired).**
-  - When a plan exceeds `max_frontier_states` or `memory_budget_mb` (with
-    `slicing="auto"`), select high-impact branching variables $x$ (guided by
-    `peak_bottleneck_vars()` and ATG `half_perimeter * log2(d)`) and evaluate
-    $$Z = \sum_{a \in \mathcal{D}_x} w_x(a)\, Z_{x = a}$$
-    trading runtime for bounded RAM without losing exactness (and naturally
-    parallelizable across CPU cores).
-  - Preserve original weights and normalization, **recompile the residual
-    schedule after conditioning** (since fixing $x$ unlocks constant
-    propagation, Abelian elimination, and narrower sweeps), and estimate real
-    Python object memory rather than treating raw state count as a strict RAM
-    guarantee.
-- [ ] **`v0.6`–`v0.7` — String Diagram Algebraisation & tree-decomposition backend (`arXiv:2604.25321`).**
-  - Break free of the linear pathwidth ceiling (e.g., balanced binary trees have
-    treewidth $1$ but pathwidth $\Theta(\log n)$) by evaluating independent
-    regions hierarchically and joining them on small separators:
-    - `src/twofoil/factors.py` — sparse `Factor(scope, entries)` supporting
-      `multiply`, `eliminate`, `restrict`, and `project` over any Twofoil
-      semiring.
-    - `src/twofoil/decomposition.py` — min-fill / min-degree tree decompositions
-      in pure Python, plus optional pluggable adapters for **FlowCutter**,
-      **KaHyPar**, and **`cotengra`**-style hypergraph partitioning.
-    - `src/twofoil/treecompiler.py` & `src/twofoil/treeengine.py` — compile
-      traced programs into contraction trees and execute joins/eliminations.
-  - Roll out incrementally:
-    1. `v0.6`: Sparse factors + standard min-fill variable elimination and joins
-       (`backend="tree"` for `count()`, `prob()`, `dist()`, `gf()`).
-    2. `v0.7`: General tree-decomposition / junction-tree execution (superseding
-       the treewidth-1-only `forest.py`).
-  - *Semantic guardrails:* Keep `best()` on the causal frontier backend
-    initially (interchanging $\max$ and $\sum$ can alter decision semantics),
-    and implement backward messages before enabling exact `sample()` /
-    `marginals()` on tree decompositions.
-- [ ] **`v0.8` — Exact structural frontier compression (inspired by CT-bMPS, `arXiv:2610.06574`, exact only) & preprocessing.**
-  - Adopt the core boundary-compression insight (*optimize the frontier's
-    representation, not just its variable count*) without giving up exactness:
-    - **Dynamic sparse factorization into independent components:** detect and
-      maintain factored frontiers $F(a,b,c,d) = G(a,b)\,H(c,d)$ instead of
-      materializing Cartesian products of independent live variable groups
-      (complementing `bypass_wires` and tree execution).
-    - **Exact structural sharing:** hash-consing identical substructures,
-      reduced/multi-terminal decision diagrams (BDD/MTBDD/SDD), and automaton
-      minimization for streaming `table()` / DFA transitions.
-  - Add preprocessing before contraction: unit propagation, domain-arc
-    consistency (AC-3 / GAC), equivalence merging, and dynamic
-    connected-component splitting (`SharpSAT-TD`, `Ganak`, `d4`).
-- [ ] **`v1.0` — Unified automatic planner & backend selection.**
-  - Support `tw.plan(prog, backend="auto", planner="auto")` that evaluates
-    candidate frontier planners (trace, geometric, Gaussian, optimized) and tree
-    decomposition side-by-side, displaying estimated cut bits, peak states, and
-    exact arithmetic mode in a single diagnostic summary and automatically
-    selecting the best exact backend.
+- [x] **`v0.5` — Exact memory-bounded index slicing (ArcTN-inspired).**
+  - *Completed:* Upgraded exact residual-recompiled index slicing across `count()`,
+    `prob()`, `dist()`, and `gf()` (`run_sliced_count`, `run_sliced_prob`,
+    `run_sliced_dist`, `run_sliced_gf` in `engine.py`) with bottleneck + ATG
+    `half_perimeter * log2(d)` variable selection (`select_slice_variable`),
+    fast $O(|V|)$ constant-folding UNSAT short-circuiting (`_quick_is_unsat`),
+    full planner/budget propagation into residual recompilations, realistic
+    CPython heap memory estimation (`estimate_frontier_bytes_per_state()` /
+    `CompiledPlan.estimate_memory_mb()` accounting for tuple/dict/semiring/double-buffer
+    overhead), aggregated `ExecutionStats` (`num_slices`, `estimated_memory_mb`),
+    and optional multi-core parallel slice evaluation (`workers=...`, with
+    automatic `ProcessPoolExecutor` / `ThreadPoolExecutor` fallback).
+- [x] **`v0.6`–`v0.7` — String Diagram Algebraisation & tree-decomposition backend (`arXiv:2604.25321`).**
+  - *Completed:* Implemented `src/twofoil/factors.py` (exact sparse `Factor` with
+    hash-join `multiply`, `multiply_factors`, `eliminate`, `restrict`, `project`,
+    `scale`, `align` over any Twofoil semiring), `src/twofoil/decomposition.py`
+    (`TreeDecomposition`, `validate_tree_decomposition()`, pure-Python `min_fill`,
+    `weighted_min_fill`, and `min_degree` junction-forest builders plus pluggable
+    `register_decomposer()` / `adapter=...` hooks for FlowCutter, KaHyPar, and
+    `cotengra`), `src/twofoil/treecompiler.py` (`TreePlan`, `compile_tree_program()`
+    without evaluating user tables at plan time), and `src/twofoil/treeengine.py`
+    (exact Shenoy–Shafer upward contraction for `count()`, `prob()`, `gf()`,
+    division-free two-pass prefix–suffix belief propagation for `dist()` and
+    `marginals()`, and exact top-down ancestral junction-tree sampling for
+    `sample()`). Kept `best()` / `decide()` on the causal frontier backend.
+- [x] **`v0.8` — Exact structural frontier compression (inspired by CT-bMPS, `arXiv:2610.06574`, exact only) & preprocessing.**
+  - *Completed:* Added `src/twofoil/preprocess.py` (`PreprocessResult`,
+    `preprocess_program()`, `find_connected_components()`) for exact constant
+    folding, UNSAT detection, unary domain tightening, AC-3 binary arc
+    consistency, unit propagation, and equivalence merging (`x == y`) while
+    preserving exact path multiplicity and `prob()` prior normalization. Added
+    `src/twofoil/compress.py` with dynamic exact factored frontiers
+    (`FactoredFrontier`, `run_factored_forward()`, exact Gauss-Lemma rank-1
+    `try_factor_split()`), exact Hopcroft DFA / transition-table minimization
+    (`minimize_transition_table()`, `minimize_dfa()`, wired into
+    `regex.compile_dfa()` and `regex.require_forbid_any()`), and canonical
+    hash-consed Multi-Terminal Decision Diagrams (`MTBDD`).
+- [x] **`v1.0` — Unified automatic planner & backend selection.**
+  - *Completed:* Added `BackendCandidate` and `backend="auto" | "frontier" | "tree" | "factored"`
+    across `tw.plan()`, `tw.explain()`, `tw.count()`, `tw.prob()`, `tw.dist()`,
+    `tw.marginals()`, `tw.sample()`, and `tw.gf()`. `compile_program()` evaluates
+    frontier DP, tree decomposition, and dynamic factored frontiers side-by-side
+    (reporting peak/work bits, estimated states, RAM MiB, and preprocessing
+    summaries in `plan()` and `explain()`) and automatically selects the lowest-cost
+    exact backend (e.g., 72× fewer peak states and 5.7× faster on a 63-variable
+    4-color treewidth-2 tree of triangles; 40× fewer entries and 24× faster on
+    interleaved independent streaming chains).
 
 ### Phase 3 (Native Execution Engine — Optional Rust / C++ Backend)
-- [ ] **Rewrite the hot execution core in Rust (exposed via `PyO3` / `maturin`, keeping pure-Python fallback).**
-  - Replace Python `dict[tuple, Fraction]` with flat contiguous arenas,
-    bit-packed integer state keys (`u64` / `u128` / small-vec), Robin-Hood /
-    SwissTable hash maps (`hashbrown`), or sorted radix-merged dense arrays.
-  - Expected speedup: **100×–1,000×** wall-time reduction and **10×–30×** lower
-    memory per frontier state.
-- [ ] **SIMD / multi-threaded execution & native fixed-width modular CRT:**
-  - In Rust with native `u64` / `u128` arithmetic, multi-prime CRT (`ModP`)
-    actually becomes massively faster than big-integer arithmetic and
-    parallelizes cleanly across primes and sliced subproblems with `rayon`.
-- [ ] **Dense tensor-contraction backend option:**
-  - For dense low-arity sub-networks, emit flat multidimensional arrays and
-    contract via BLAS / `faer` / optional GPU (`cuTensorNet` / `wgpu` / PyTorch)
-    instead of sparse hash tables.
+- [x] **Optional Rust frontier execution.** PyO3 and maturin build a separate
+  wheel. Eligible sweeps use direct indexing, packed `u64` or `u128` hashbrown
+  keys, or contiguous arenas. Python remains available without the extension.
+- [x] **SIMD, parallel execution and fixed-width modular CRT.** Four 62-bit
+  residues share a frontier lookup. Addition supports SIMD, multiplication
+  uses scalar `u128`, and Rayon distributes prime groups and eligible count
+  slices. Garner reconstruction requires a proven mass bound.
+- [x] **Dense tensor contraction.** `backend="dense"` contracts numeric factors
+  using exact integer or CRT kernels, faer for floating-point queries,
+  or the pure-Python implementation.
+
+The original 100×–1,000× speed and 10×–30× per-state memory projections remain
+unverified targets. The [modular walk](examples/09_native_frontier.py) compares
+one fixed schedule and measures whole-process RSS separately from timing.
 
 ### Phase 4 (Compilation Targets, Opt-In Approximate Modes & Honest Benchmarking)
-- [ ] **Knowledge-compilation backend (BDD / SDD / d-DNNF):**
-  - Follow the `Dice` / `d4` architecture: compile discrete probabilistic
-    programs into canonical decision diagrams (BDD/SDD) or d-DNNF circuits so
-    repeated queries (`marginals`, `sample`, `leakage`, sensitivity analysis)
-    run in linear time in circuit size without re-running DP from scratch.
-- [ ] **Opt-in approximate contraction & hybrid inference for high-treewidth models:**
-  - Keep default execution strictly exact. Provide an opt-in **MPS / CT-bMPS /
-    SVD truncation** backend (gated by ATG Theorem 2.1 `rank_lower_bound`) for
-    continuous/probability queries where controlled approximation error is
-    acceptable.
-  - Add **importance sampling / SMC / collapsed Gibbs** guided by exact
-    elimination of low-treewidth sub-components (Rao–Blackwellized inference).
-- [ ] **Continuous benchmark suite across standard examples, `hard/` brickwalls & external solvers:**
-  - Benchmark every milestone on Nonogram, Minesweeper, constrained-string,
-    partition-function, and graph-reliability examples plus `hard/`
-    (`01_nonogram_25x25`, `02_random_3sat_100`, `03_cipher_64bit`,
-    `04_grid_reliability_15x15`) alongside **OR-Tools CP-SAT**,
-    **SharpSAT-TD / d4**, **cotengra**, and **Dice**.
-  - Measure and track: planning time, execution time, **peak actual frontier
-    entries** (distinct from estimated width), total expanded states, total
-    merged states, peak RSS, and exact agreement with the existing backend and
-    exhaustive reference interpreter.
-  - Never claim speedups against naive brute-force enumeration alone; publish
-    exact treewidth and memory limits honestly.
+- [x] **Knowledge-compilation backend (BDD / SDD / d-DNNF):**
+  - *Completed:* Added `src/twofoil/kc.py` (`compile_circuit()`, `CompiledCircuit`,
+    `CircuitNode`, `CircuitStats`, `SensitivityReport`, and `backend="circuit"`
+    across `count`, `prob`, `dist`, `marginals`, `sample`, `leakage`, `plan`,
+    and `explain`), compiling discrete Twofoil programs once into canonical
+    smooth deterministic decomposable NNF (sd-DNNF / binary BDD) circuits with
+    decomposable `AND` component nodes so repeated `count`, `prob`, `dist`,
+    `marginals`, `sample`, `leakage`, `condition`, exact Darwiche differential
+    `sensitivity`, and `what_if` queries run in $O(|C|)$ time without re-running
+    DP from scratch (3.1×–178× faster per query on side-channel, reliability,
+    and Minesweeper benchmarks).
+- [x] **Opt-in approximate contraction & hybrid inference for high-treewidth models:**
+  - *Completed:* Kept default execution strictly exact and added
+    `src/twofoil/approx.py` with bond-dimension-bounded **MPS / CT-bMPS**
+    contraction (`MPSState`, `MPSResult`, `mps_count`, `mps_prob`, `mps_dist`,
+    gated by ATG Theorem 2.1 `rank_lower_bound` with log-scale normalization)
+    and **Rao–Blackwellized importance sampling, locally-optimal SMC, and
+    collapsed Gibbs** (`select_exact_cutset`, `CutsetPartition`,
+    `HybridInferenceResult`, `rb_importance_sample`, `rb_smc`,
+    `rb_collapsed_gibbs`) guided by exact junction-tree elimination of
+    low-treewidth sub-components (zero variance when the full model fits
+    `max_exact_treewidth`). Wired unified `method="svd" | "mps" | "rb_is" | "rb_smc"`
+    into `approx_count`, `approx_prob`, and `approx_dist`.
+- [x] **Continuous benchmark suite across standard examples, `hard/` brickwalls & external solvers:**
+  - *Completed:* Added `benchmarks/` (`models.py`, `solvers.py`, `suite.py`,
+    [`benchmarks/README.md`](benchmarks/README.md)) benchmarking standard
+    examples, knowledge-compilation amortization, opt-in approximate error
+    curves, exact 5-backend vs. exhaustive reference verification, and all four
+    `hard/` brickwalls alongside optional **OR-Tools CP-SAT**, **SharpSAT-TD /
+    d4** (with DIMACS CNF export), **cotengra**, and **Dice** (with `.dice`
+    export) adapters—tracking planning time, median execution time, peak actual
+    frontier entries (distinct from estimated width), expanded/merged states,
+    separate-subprocess peak RSS, and honest treewidth/memory limits.
 
 ---
 

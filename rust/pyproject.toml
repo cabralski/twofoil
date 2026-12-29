@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "twofoil-native"
+version = "0.1.0"
+description = "Optional native Rust execution core for twofoil"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[tool.maturin]
+module-name = "_twofoil_native"
+bindings = "pyo3"
+features = []
+profile = "release"

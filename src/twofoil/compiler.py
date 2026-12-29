@@ -5,24 +5,55 @@ from __future__ import annotations
 import heapq
 import math
 import operator
+import sys
+import time
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from fractions import Fraction
 from functools import reduce
 from itertools import pairwise, zip_longest
 from typing import Any
 
-from twofoil.abelian import successive_digits
+from twofoil.abelian import abelian_trellis_order, successive_digits
+from twofoil.gaussian import gaussian_sweep_order
 from twofoil.geometry import (
     Point2D,
+    SlicingCandidate,
     SweepLayout,
     _cut_profile,
     geometric_sweep_order,
     greedy_frontier_order,
+    log2_sum_exp2,
     min_fill_order,
+    refine_order_local,
+    select_slicing_variables,
 )
 from twofoil.ir import Node, TracedProgram
+from twofoil.optimizer import optimize_linear_order
 from twofoil.semirings import Poly
+
+VALID_PLANNERS = (
+    "auto",
+    "trace",
+    "none",
+    "geometric",
+    "gaussian",
+    "greedy",
+    "min_fill",
+    "light",
+    "heavy",
+)
+
+VALID_BACKENDS = (
+    "auto",
+    "frontier",
+    "tree",
+    "factored",
+    "native",
+    "dense",
+    "circuit",
+)
 
 
 @dataclass(frozen=True)
@@ -53,6 +84,47 @@ class BypassWire:
 
 
 @dataclass(frozen=True)
+class PlannerCandidate:
+    """Simulated schedule cost metrics for one candidate variable-ordering planner."""
+
+    name: str
+    peak_cut_bits: float
+    total_work_bits: float
+    total_bit_rent: float
+    peak_live_vars: int
+    num_steps: int
+    selected: bool = False
+
+
+@dataclass(frozen=True)
+class BackendCandidate:
+    """Side-by-side exact backend comparison entry (frontier DP vs tree vs factored)."""
+
+    name: str
+    peak_width_bits: float
+    total_work_bits: float
+    estimated_states: float
+    estimated_memory_mb: float
+    details: str = ""
+    selected: bool = False
+
+
+@dataclass(frozen=True)
+class NttSubdagFold:
+    """Independent additive or XOR sub-DAG collapsed via NTT / WHT."""
+
+    kind: str  # "ADD" or "XOR"
+    root_nid: int
+    choice_nids: tuple[int, ...]
+    arrays: tuple[tuple[int, ...], ...]
+    const_offset: int
+    prior_product: int
+    total_mass_bound: int
+    out_span: int
+    has_unary_filters: bool = False
+
+
+@dataclass(frozen=True)
 class CompiledPlan:
     """Compiled frontier-DP schedule and ATG diagnostic metrics."""
 
@@ -74,51 +146,206 @@ class CompiledPlan:
     max_possible_paths: int
     ntt_fastpath: tuple[str, int, tuple[int, ...]] | None = None
     # If not None: ("ADD" or "XOR", target_nid, choice_nids)
+    ntt_folds: tuple[NttSubdagFold, ...] = ()
     unconstrained_cut_bits: float = 0.0
     # Prior factors for uniform choices that no longer have a CHOOSE step.
     eliminated_uniform_domain_sizes: tuple[int, ...] = ()
+    # Work-aware schedule cost & planner comparison diagnostics (v0.2)
+    total_work_bits: float = 0.0
+    total_bit_rent: float = 0.0
+    planning_time_s: float = 0.0
+    selected_planner: str = "trace"
+    candidate_plans: tuple[PlannerCandidate, ...] = ()
+    # Hooked ATG diagnostics: Cauchy-Crofton cut estimate, perimeter slicing, abelian trellis
+    geometric_cut_bits: float = 0.0
+    slicing_candidates: tuple[SlicingCandidate, ...] = ()
+    abelian_blocks: int = 0
+    abelian_peak_cut_rank: int = 1
+    # Phase 2 unified backend selection & preprocessing diagnostics (v0.8 - v1.0)
+    selected_backend: str = "frontier"
+    backend_candidates: tuple[BackendCandidate, ...] = ()
+    tree_plan: Any = None
+    preprocess_summary: str = ""
+    preprocess_unsat: bool = False
+    preprocess_prior_ratio: Fraction = Fraction(1)
+    preprocess_components: int = 1
 
-    def peak_bottleneck_vars(self, limit: int | None = None) -> tuple[str, ...]:
-        """Return variable labels live at the first peak frontier step."""
+    def peak_bottleneck_nids(self, limit: int | None = None) -> tuple[int, ...]:
+        """Return node IDs live at the first peak frontier step."""
         if not self.peak_live_vars or not self.steps:
             return ()
         live: tuple[int, ...] = ()
         for step in self.steps:
-            writes = step.kind in ("CHOOSE", "DECIDE", "OP")
+            writes = step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "OP")
             cand = step.live_in + ((step.nid,) if writes and step.nid not in step.in_index else ())
             if len(cand) == self.peak_live_vars:
                 live = cand
                 break
         if limit is not None:
             live = live[:limit]
+        return live
+
+    def peak_bottleneck_vars(self, limit: int | None = None) -> tuple[str, ...]:
+        """Return variable labels live at the first peak frontier step."""
+        live = self.peak_bottleneck_nids(limit=limit)
         return tuple(
             self.nodes[i].name or f"{self.nodes[i].op.lower()}#{i}"
             for i in live
         )
 
-    def estimate_states_for_memory(self, memory_budget_mb: float) -> int:
+    def estimate_bytes_per_state(self, *, semiring_kind: str = "int", double_buffered: bool = True) -> int:
+        """Estimate bytes per state for the selected frontier implementation."""
+        value_bits = float(max(64, int(self.max_possible_paths).bit_length()))
+        return estimate_frontier_bytes_per_state(
+            self.peak_live_vars,
+            semiring_kind=semiring_kind,
+            value_bits=value_bits,
+            double_buffered=double_buffered,
+            native=self.selected_backend == "native",
+        )
+
+    def estimate_memory_mb(
+        self,
+        states: int | None = None,
+        *,
+        semiring_kind: str = "int",
+        double_buffered: bool = True,
+    ) -> float:
+        """Estimate frontier RAM in MiB for `states` (or estimated peak cut states)."""
+        if states is None:
+            est_states = 2.0 ** min(max(0.0, self.peak_cut_bits), 60.0)
+        else:
+            est_states = float(max(0, states))
+        bps = self.estimate_bytes_per_state(semiring_kind=semiring_kind, double_buffered=double_buffered)
+        return (est_states * bps) / (1024.0 * 1024.0)
+
+    def estimate_states_for_memory(
+        self,
+        memory_budget_mb: float,
+        *,
+        semiring_kind: str = "int",
+        double_buffered: bool = True,
+    ) -> int:
         """Estimate maximum frontier states that fit within `memory_budget_mb` MB."""
-        bytes_per_state = 512 + 128 * max(1, self.peak_live_vars)
+        bytes_per_state = self.estimate_bytes_per_state(
+            semiring_kind=semiring_kind,
+            double_buffered=double_buffered,
+        )
         return max(1, int((memory_budget_mb * 1024.0 * 1024.0) // bytes_per_state))
 
-    def summary(self) -> str:
+    def format_candidate_comparison(self, *, limit: int = 8) -> list[str]:
+        """Format evaluated candidate planners sorted by work-aware schedule cost."""
+        if len(self.candidate_plans) <= 1:
+            return []
+        lines = ["  candidate planners (peak / work / rent bits, live vars):"]
+        for cand in self.candidate_plans[:limit]:
+            marker = "*" if cand.selected else " "
+            lines.append(
+                f"    {marker} {cand.name}: {cand.peak_cut_bits:.2f} / "
+                f"{cand.total_work_bits:.2f} / {cand.total_bit_rent:.2f} "
+                f"({cand.peak_live_vars} vars, {cand.num_steps} steps)"
+            )
+        if len(self.candidate_plans) > limit:
+            lines.append(f"      … +{len(self.candidate_plans) - limit} more candidates")
+        return lines
+
+    def format_backend_comparison(self) -> list[str]:
+        """Format side-by-side backend comparison (frontier DP vs tree vs factored)."""
+        if len(self.backend_candidates) <= 1:
+            return []
+        lines = ["  candidate backends (peak / work bits, est RAM):"]
+        for bc in self.backend_candidates:
+            marker = "*" if bc.selected else " "
+            detail = f" — {bc.details}" if bc.details else ""
+            lines.append(
+                f"    {marker} {bc.name}: {bc.peak_width_bits:.2f} / "
+                f"{bc.total_work_bits:.2f} bits (~{bc.estimated_memory_mb:.2f} MiB){detail}"
+            )
+        return lines
+
+    def summary(self, *, compare_planners: bool = True) -> str:
         lines = [
             f"Twofoil Plan: {self.program_name}",
+            f"  backend: {self.selected_backend} (planner={self.selected_planner}, {self.planning_time_s * 1000:.2f} ms)",
             f"  steps: {len(self.steps)} (decisions={self.has_decisions})",
             f"  raw paths: ~{self.max_possible_paths:,}" if self.max_possible_paths < 10**18 else f"  raw paths: ~10^{math.log10(max(1, self.max_possible_paths)):.1f}",
             f"  peak live frontier vars: {self.peak_live_vars}",
-            f"  peak cut width (est): {self.peak_cut_bits:.2f} bits",
+            f"  peak cut width (est): {self.peak_cut_bits:.2f} bits (work {self.total_work_bits:.2f} bits, rent {self.total_bit_rent:.2f} bits, ~{self.estimate_memory_mb():.2f} MiB)",
             f"  ATG planar perimeter bound: {self.perimeter_lower_bound:.2f} bits (sweep={math.degrees(self.sweep_angle):.1f} deg)",
             f"  abelian eliminated vars (Lemma A.4): {len(self.eliminated_abelian_vars)}",
             f"  bypass wires (Sec 17): {len(self.bypass_wires)}",
         ]
+        if self.preprocess_summary:
+            lines.append(f"  {self.preprocess_summary}")
+        if self.geometric_cut_bits > 0.0:
+            lines.append(f"  ATG geometric cut estimate: {self.geometric_cut_bits:.2f} bits")
+        if self.abelian_blocks > 0:
+            lines.append(
+                f"  abelian trellis (Thm A.1): {self.abelian_blocks} block(s), "
+                f"peak cut rank {self.abelian_peak_cut_rank}"
+            )
+        if self.slicing_candidates:
+            top_slice = ", ".join(
+                f"{c.name or f'choose#{c.nid}'} (-{c.perimeter_drop:.2f} perim)"
+                for c in self.slicing_candidates[:3]
+            )
+            lines.append(f"  top perimeter slicing vars: {top_slice}")
+        if compare_planners:
+            lines.extend(self.format_backend_comparison())
+            lines.extend(self.format_candidate_comparison())
         if self.ntt_fastpath is not None:
             kind, _, cids = self.ntt_fastpath
             lines.append(f"  NTT/WHT diagonalization fastpath: {kind} over {len(cids)} independent choices")
+        elif self.ntt_folds:
+            total_c = sum(len(f.choice_nids) for f in self.ntt_folds)
+            lines.append(
+                f"  NTT/WHT collapsed sub-DAGs: {len(self.ntt_folds)} fold(s) covering {total_c} choices"
+            )
         return "\n".join(lines)
 
     def __str__(self) -> str:
         return self.summary()
+
+
+def estimate_frontier_bytes_per_state(
+    peak_live_vars: int,
+    *,
+    semiring_kind: str = "int",
+    value_bits: float = 64.0,
+    double_buffered: bool = True,
+    native: bool = False,
+) -> int:
+    """Estimate realistic heap bytes per live frontier entry (CPython or native Rust).
+
+    When `native=True`, models Rust's bit-packed `u64`/`u128` SwissTable or flat arena
+    (~16-48 B/state instead of ~200-500 B/state in CPython).
+    """
+    k = max(1, int(peak_live_vars))
+    if native:
+        # Bit-packed u64/u128 key (8-16 B) or flat arena + u64/u128/[u64;4] value + hashbrown ctrl (~12% overhead)
+        key_bytes = 8 if k <= 8 else (16 if k <= 16 else 8 * k)
+        val_bytes = 8 if value_bits <= 64 else (16 if value_bits <= 128 else 32)
+        single = int(math.ceil((key_bytes + val_bytes + 4) * 1.15))
+        return int(round(single * (2.0 if double_buffered else 1.0)))
+    tuple_base = sys.getsizeof(())
+    # Key tuple + pointer array (8 B/elem) + amortized element objects (~32 B/elem)
+    key_bytes = tuple_base + 40 * k
+    limbs = max(1, int(math.ceil(max(1.0, float(value_bits)) / 30.0)))
+    if semiring_kind == "fraction":
+        val_bytes = 192 + 8 * limbs
+    elif semiring_kind == "poly":
+        val_bytes = 512
+    elif semiring_kind == "dual":
+        val_bytes = 256
+    elif semiring_kind == "float":
+        val_bytes = 24
+    else:
+        # Python int: 28 B header + 4 B per 30-bit limb
+        val_bytes = 28 + 4 * limbs
+    # Dict table slot (~24 B) / 0.55 load factor + GC/allocator overhead
+    dict_slot_bytes = 48
+    single_table_bytes = key_bytes + val_bytes + dict_slot_bytes
+    return int(round(single_table_bytes * (2.15 if double_buffered else 1.15)))
 
 
 def dependency_order(nodes: Sequence[Node], roots: Sequence[int]) -> list[Node]:
@@ -446,41 +673,137 @@ def _decode_bits(nodes: list[Node], eq: _Equation) -> list[int]:
     return list(pivots.values())
 
 
+def _split_equation_components(
+    equations: Sequence[_Equation],
+) -> list[tuple[list[int], list[_Equation]]]:
+    """Split linear equations into syntactic connected components over their variables."""
+    var_to_eqs: dict[int, list[int]] = {}
+    empty_eqs: list[_Equation] = []
+    for idx, eq in enumerate(equations):
+        coeffs = eq[1]
+        if not coeffs:
+            empty_eqs.append(eq)
+            continue
+        for v in coeffs:
+            var_to_eqs.setdefault(v, []).append(idx)
+
+    components: list[tuple[list[int], list[_Equation]]] = []
+    if empty_eqs:
+        components.append(([], empty_eqs))
+
+    seen_v: set[int] = set()
+    seen_e: set[int] = set()
+    for start_v in sorted(var_to_eqs):
+        if start_v in seen_v:
+            continue
+        comp_vars: list[int] = []
+        comp_eq_ids: list[int] = []
+        queue = deque([start_v])
+        seen_v.add(start_v)
+        while queue:
+            v = queue.popleft()
+            comp_vars.append(v)
+            for e_idx in var_to_eqs[v]:
+                if e_idx in seen_e:
+                    continue
+                seen_e.add(e_idx)
+                comp_eq_ids.append(e_idx)
+                for nb in equations[e_idx][1]:
+                    if nb not in seen_v:
+                        seen_v.add(nb)
+                        queue.append(nb)
+        comp_vars.sort()
+        comp_eq_ids.sort()
+        components.append((comp_vars, [equations[i] for i in comp_eq_ids]))
+    return components
+
+
+@dataclass(frozen=True)
+class _AbelianPassMeta:
+    """Diagnostics & trellis ordering produced by the abelian coset pass."""
+
+    num_blocks: int = 0
+    peak_cut_rank: int = 1
+    trellis_var_order: tuple[int, ...] = ()
+
+
 def _apply_abelian_coset_pass(
     prog: TracedProgram,
-) -> tuple[list[Node], list[int], tuple[int, ...]]:
-    """Eliminate forced choices, then revisit guards and previously opaque terms."""
+) -> tuple[list[Node], list[int], tuple[int, ...], _AbelianPassMeta]:
+    """Eliminate forced choices using Theorem A.1 trellis ordering before Lemma A.4."""
     nodes = list(prog.nodes)
     requires = list(prog.requires)
     eliminated: list[int] = []
+    seen_block_keys: set[tuple[int, tuple[int, ...]]] = set()
+    peak_cut_rank = 1
+    trellis_vars: list[int] = []
+    seen_trellis: set[int] = set()
+
     while requires:
         systems, packed, consumed = _equations(nodes, requires)
         before = len(eliminated)
         for q, equations in systems.items():
-            # Prefer a unit pivot, even if the last variable has a nonunit
-            # coefficient. Keep weighted choices free when possible.
-            divisors: dict[int, int] = {}
-            for _, coeffs, _ in equations:
-                for v, c in coeffs.items():
-                    divisors[v] = math.gcd(divisors.get(v, q), c)
-            variables = sorted(divisors, key=lambda v: (
-                divisors[v] == 1, nodes[v].data[1] is None, v,
-            ))
-            matrix = [[coeffs.get(v, 0) for v in variables] for _, coeffs, _ in equations]
-            spec = successive_digits(matrix, [b for _, _, b in equations], modulus=q)
-            if not spec.code_size:
-                false = len(nodes)
-                nodes.append(Node(false, "CONST", data=False))
-                return nodes, [false], tuple(sorted(eliminated))
-            for col, (_, coeffs, rhs) in spec.forced_rules.items():
-                v = variables[col]
-                args = tuple(variables[j] for j in coeffs)
-                nodes[v] = Node(v, "AFFINE_MOD", args, (q, tuple(coeffs.values()), rhs), nodes[v].name)
-                eliminated.append(v)
-            # Partial digits impose residual restrictions on the free choices.
-            # Retain the checks until every free tuple is a valid prefix.
-            if all(size in (1, q) for size in spec.digit_sizes):
-                consumed.update(r for r, _, _ in equations)
+            for comp_vars, comp_eqs in _split_equation_components(equations):
+                if not comp_vars:
+                    if any(b % q != 0 for _, _, b in comp_eqs):
+                        false = len(nodes)
+                        nodes.append(Node(false, "CONST", data=False))
+                        return (
+                            nodes,
+                            [false],
+                            tuple(sorted(eliminated)),
+                            _AbelianPassMeta(len(seen_block_keys), peak_cut_rank, tuple(trellis_vars)),
+                        )
+                    consumed.update(r for r, _, _ in comp_eqs)
+                    continue
+
+                # Compute per-variable coefficient gcd mod q: non-unit divisors cannot
+                # serve as unit pivots and stay in the locked prefix. Weighted choices
+                # stay free on cut-rank ties to avoid unnecessary PRIOR nodes.
+                divisors: dict[int, int] = {}
+                for _, coeffs, _ in comp_eqs:
+                    for v, c in coeffs.items():
+                        divisors[v] = math.gcd(divisors.get(v, q), c)
+                matrix = [[coeffs.get(v, 0) for v in comp_vars] for _, coeffs, _ in comp_eqs]
+                rhs_vec = [b for _, _, b in comp_eqs]
+                locked_prefix = [idx for idx, v in enumerate(comp_vars) if divisors[v] != 1]
+                prefer_free = [idx for idx, v in enumerate(comp_vars) if nodes[v].data[1] is not None]
+
+                trellis = abelian_trellis_order(
+                    matrix,
+                    modulus=q,
+                    locked_prefix=locked_prefix,
+                    prefer_free=prefer_free,
+                )
+                for blk in trellis.blocks:
+                    seen_block_keys.add((q, tuple(sorted(comp_vars[i] for i in blk))))
+                if trellis.peak_cut_rank > peak_cut_rank:
+                    peak_cut_rank = trellis.peak_cut_rank
+                for col in trellis.order:
+                    v = comp_vars[col]
+                    if v not in seen_trellis:
+                        seen_trellis.add(v)
+                        trellis_vars.append(v)
+
+                spec = successive_digits(matrix, rhs_vec, order=trellis.order, modulus=q)
+                if not spec.code_size:
+                    false = len(nodes)
+                    nodes.append(Node(false, "CONST", data=False))
+                    return (
+                        nodes,
+                        [false],
+                        tuple(sorted(eliminated)),
+                        _AbelianPassMeta(len(seen_block_keys), peak_cut_rank, tuple(trellis_vars)),
+                    )
+                for col, (_, coeffs, rhs) in spec.forced_rules.items():
+                    v = comp_vars[col]
+                    args = tuple(comp_vars[j] for j in coeffs)
+                    nodes[v] = Node(v, "AFFINE_MOD", args, (q, tuple(coeffs.values()), rhs), nodes[v].name)
+                    eliminated.append(v)
+                # Partial digits impose residual restrictions on the free choices.
+                # Retain the checks until every free tuple is a valid prefix.
+                if all(size in (1, q) for size in spec.digit_sizes):
+                    consumed.update(r for r, _, _ in comp_eqs)
         for modulus, eq in packed:
             # Equations sharing a pivot must be re-normalized after substitution.
             if any(nodes[v].op != "CHOOSE" for v in eq[1]):
@@ -500,53 +823,515 @@ def _apply_abelian_coset_pass(
         requires = [r for r in requires if r not in consumed]
         if len(eliminated) == before:
             break
-    return nodes, requires, tuple(sorted(eliminated))
+    return (
+        nodes,
+        requires,
+        tuple(sorted(eliminated)),
+        _AbelianPassMeta(len(seen_block_keys), peak_cut_rank, tuple(trellis_vars)),
+    )
 
 
-def _detect_ntt_fastpath(
-    nodes: Sequence[Node],
-    requires: Sequence[int],
-    weights: Sequence[int],
-    output_nid: int | None,
-) -> tuple[str, int, tuple[int, ...]] | None:
-    """Detect pure independent additive or XOR folds for direct NTT / WHT diagonalization."""
-    if requires or weights or output_nid is None:
-        return None
-    # Collect associative ADD or XOR tree over distinct CHOOSE nodes with integer domains.
-    root_op = nodes[output_nid].op
-    if root_op not in ("ADD", "XOR"):
-        return None
+_SAFE_UNARY_INT_OPS = frozenset({
+    "ADD", "SUB", "MUL", "NEG", "BAND", "BOR", "XOR", "LAND", "LOR", "LNOT",
+    "EQ", "NE", "LT", "LE", "GT", "GE", "WHERE",
+})
+_INT_RESULT_OPS = frozenset({
+    "ADD", "SUB", "MUL", "FLOORDIV", "MOD", "NEG", "BAND", "BOR", "XOR",
+    "LSHIFT", "RSHIFT", "LAND", "LOR", "LNOT", "EQ", "NE", "LT", "LE", "GT", "GE",
+    "AFFINE_MOD", "AFFINE_BIT", "AFFINE_XOR",
+})
 
-    choice_ids: list[int] = []
+
+def _eval_pure_unary(node: Node, env: dict[int, Any]) -> Any:
+    op = node.op
+    if op == "CONST":
+        return node.data
+    args = node.args
+    if op == "ADD":
+        return env[args[0]] + env[args[1]]
+    if op == "SUB":
+        return env[args[0]] - env[args[1]]
+    if op == "MUL":
+        return env[args[0]] * env[args[1]]
+    if op == "FLOORDIV":
+        return env[args[0]] // env[args[1]]
+    if op == "MOD":
+        return env[args[0]] % env[args[1]]
+    if op == "NEG":
+        return -env[args[0]]
+    if op == "BAND":
+        return env[args[0]] & env[args[1]]
+    if op == "BOR":
+        return env[args[0]] | env[args[1]]
+    if op == "XOR":
+        return env[args[0]] ^ env[args[1]]
+    if op == "LNOT":
+        return not bool(env[args[0]])
+    if op == "LAND":
+        return bool(env[args[0]]) and bool(env[args[1]])
+    if op == "LOR":
+        return bool(env[args[0]]) or bool(env[args[1]])
+    if op == "EQ":
+        return env[args[0]] == env[args[1]]
+    if op == "NE":
+        return env[args[0]] != env[args[1]]
+    if op == "LT":
+        return env[args[0]] < env[args[1]]
+    if op == "LE":
+        return env[args[0]] <= env[args[1]]
+    if op == "GT":
+        return env[args[0]] > env[args[1]]
+    if op == "GE":
+        return env[args[0]] >= env[args[1]]
+    if op == "WHERE":
+        return env[args[1]] if env[args[0]] else env[args[2]]
+    raise ValueError(f"Unsupported unary fold op: {op}")
+
+
+def _unary_cone(nodes: Sequence[Node], root: int) -> tuple[int, set[int]] | None:
+    """Return `(choice_nid, non_const_cone_nids)` if `root` is a pure unary cone over one CHOOSE."""
+    choice_nid: int | None = None
+    cone: set[int] = set()
+    stack = [root]
     seen: set[int] = set()
-    stack = [output_nid]
     while stack:
         nid = stack.pop()
-        node = nodes[nid]
-        if node.op == root_op:
-            stack.append(node.args[1])
-            stack.append(node.args[0])
-        elif node.op == "CONST" and node.data == 0:
+        if nid in seen:
             continue
-        elif node.op == "CHOOSE":
-            if nid in seen:
-                return None  # shared choice -> not independent
-            dom, weights_for_choice = node.data
-            if weights_for_choice is not None and not all(isinstance(w, int) and w >= 0 for w in weights_for_choice):
+        seen.add(nid)
+        node = nodes[nid]
+        op = node.op
+        if op == "CONST":
+            if type(node.data) not in (int, bool):
                 return None
-            if not all(isinstance(v, int) and v >= 0 for v in dom):
+            continue
+        if op == "CHOOSE":
+            if choice_nid is not None and choice_nid != nid:
                 return None
-            seen.add(nid)
-            choice_ids.append(nid)
-        else:
-            return None
+            choice_nid = nid
+            continue
+        if op in _SAFE_UNARY_INT_OPS:
+            cone.add(nid)
+            stack.extend(node.args)
+            continue
+        if op in ("MOD", "FLOORDIV"):
+            divisor = nodes[node.args[1]]
+            if divisor.op == "CONST" and type(divisor.data) is int and divisor.data != 0:
+                cone.add(nid)
+                stack.extend(node.args)
+                continue
+        return None
+    if choice_nid is None:
+        return None
+    return choice_nid, cone
 
-    if len(choice_ids) < 8:
-        return None
-    # Dense transforms allocate by largest index, even for sparse domains.
-    if sum(max(nodes[c].data[0]) + 1 for c in choice_ids) > 2**21:
-        return None
-    return (root_op, output_nid, tuple(choice_ids))
+
+def _is_known_int_node(nodes: Sequence[Node], nid: int) -> bool:
+    node = nodes[nid]
+    op = node.op
+    if op == "CONST":
+        return type(node.data) in (int, bool)
+    if op in ("CHOOSE", "DECIDE"):
+        dom = node.data[0]
+        return bool(dom) and all(type(v) in (int, bool) for v in dom)
+    if op == "NTT_FOLD":
+        return True
+    return op in _INT_RESULT_OPS
+
+
+def _collapse_ntt_subdags(
+    nodes: list[Node],
+    requires: list[int],
+    weights: list[int],
+    *,
+    output_nid: int | None,
+    extra_protected_roots: Sequence[int] = (),
+    min_fold_choices: int = 8,
+) -> tuple[list[Node], list[int], list[int], tuple[NttSubdagFold, ...], set[int]]:
+    """Detect and collapse independent ADD / XOR sub-DAGs (with unary filters/weights) via NTT/WHT."""
+    init_roots: set[int] = set(requires) | set(weights)
+    if output_nid is not None:
+        init_roots.add(output_nid)
+    init_roots.update(extra_protected_roots)
+    init_roots.update(n.nid for n in nodes if n.op in ("CHOOSE", "DECIDE"))
+    ordered = dependency_order(nodes, sorted(init_roots))
+    needed = {node.nid for node in ordered}
+
+    # Build consumer lists with multiplicity over `needed`.
+    dag_consumers: dict[int, list[int]] = {u: [] for u in needed}
+    for node in ordered:
+        for a in node.args:
+            if a in dag_consumers:
+                dag_consumers[a].append(node.nid)
+
+    req_indices_by_nid: dict[int, list[int]] = {}
+    for idx, r in enumerate(requires):
+        if r in needed:
+            req_indices_by_nid.setdefault(r, []).append(idx)
+    wt_indices_by_nid: dict[int, list[int]] = {}
+    for idx, w in enumerate(weights):
+        if w in needed:
+            wt_indices_by_nid.setdefault(w, []).append(idx)
+
+    protected_set: set[int] = set(extra_protected_roots)
+    if output_nid is not None:
+        protected_set.add(output_nid)
+
+    # Identify pure unary requires and weights on individual CHOOSE nodes.
+    unary_req_idx: dict[int, list[int]] = {}
+    unary_wt_idx: dict[int, list[int]] = {}
+    unary_cone_nodes: dict[int, set[int]] = {}
+
+    for idx, r in enumerate(requires):
+        if r not in needed:
+            continue
+        parsed = _unary_cone(nodes, r)
+        if parsed is not None:
+            cid, cone = parsed
+            unary_req_idx.setdefault(cid, []).append(idx)
+            unary_cone_nodes.setdefault(cid, set()).update(cone)
+
+    for idx, w in enumerate(weights):
+        if w not in needed:
+            continue
+        parsed = _unary_cone(nodes, w)
+        if parsed is not None:
+            cid, cone = parsed
+            unary_wt_idx.setdefault(cid, []).append(idx)
+            unary_cone_nodes.setdefault(cid, set()).update(cone)
+
+    # Check which CHOOSE nodes are exclusively owned (aside from their own unary cones)
+    # by a single DAG consumer.
+    exclusive_choice_parent: dict[int, int] = {}
+    for node in ordered:
+        if node.op != "CHOOSE":
+            continue
+        c = node.nid
+        if c in protected_set:
+            continue
+        dom, wts = node.data
+        if not dom or not all(type(v) in (int, bool) for v in dom):
+            continue
+        if wts is not None and not all(type(w) is int and w >= 0 for w in wts):
+            continue
+        cone = unary_cone_nodes.get(c, set())
+        # Verify no node in `cone` is referenced outside `cone` or outside this choice's unary reqs/wts.
+        if any(u in protected_set for u in cone):
+            continue
+        if any(cons not in cone for u in cone for cons in dag_consumers[u]):
+            continue
+        # Any require/weight on `c` itself is already counted in `unary_req_idx[c]` / `unary_wt_idx[c]`
+        # because `_unary_cone(nodes, c)` returns `(c, set())`.
+        ext_consumers = [cons for cons in dag_consumers[c] if cons not in cone]
+        if len(ext_consumers) == 1:
+            exclusive_choice_parent[c] = ext_consumers[0]
+
+    def _eval_choice_distribution(
+        cid: int, kind: str
+    ) -> tuple[int, tuple[int, ...], int, int, bool] | None:
+        """Return `(offset, arr, prior_mass, mass_sum, had_unary)` for one choice, or None."""
+        dom, wts = nodes[cid].data
+        if kind == "XOR" and any(int(v) < 0 for v in dom):
+            return None
+        prior_mass = len(dom) if wts is None else sum(wts)
+        u_reqs = [requires[i] for i in unary_req_idx.get(cid, ())]
+        u_wts = [weights[i] for i in unary_wt_idx.get(cid, ())]
+        had_unary = bool(u_reqs or u_wts)
+        cone_nodes = [nodes[u] for u in sorted(unary_cone_nodes.get(cid, ()))]
+        const_env: dict[int, Any] = {}
+        for cn in cone_nodes:
+            for a in cn.args:
+                if nodes[a].op == "CONST" and a not in const_env:
+                    const_env[a] = nodes[a].data
+
+        mass_by_val: dict[int, int] = {}
+        for i, raw_v in enumerate(dom):
+            w_prior = 1 if wts is None else wts[i]
+            if w_prior == 0:
+                continue
+            if had_unary:
+                env = dict(const_env)
+                env[cid] = raw_v
+                for cn in cone_nodes:
+                    env[cn.nid] = _eval_pure_unary(cn, env)
+                if any(not env[r] for r in u_reqs):
+                    continue
+                mult = 1
+                for wn in u_wts:
+                    wv = env[wn]
+                    if type(wv) is not int or wv < 0:
+                        return None
+                    mult *= wv
+                    if mult == 0:
+                        break
+                eff_w = w_prior * mult
+                if eff_w == 0:
+                    continue
+            else:
+                eff_w = w_prior
+            iv = int(raw_v)
+            mass_by_val[iv] = mass_by_val.get(iv, 0) + eff_w
+
+        if not mass_by_val:
+            return 0, (0,), prior_mass, 0, had_unary
+
+        min_v = min(mass_by_val)
+        max_v = max(mass_by_val)
+        offset = min_v if kind == "ADD" else 0
+        span = (max_v - offset) + 1
+        if span > 2**21:
+            return None
+        arr = [0] * span
+        mass_sum = 0
+        for v, w in mass_by_val.items():
+            arr[v - offset] = w
+            mass_sum += w
+        return offset, tuple(arr), prior_mass, mass_sum, had_unary
+
+    def _root_use_count(u: int) -> int:
+        return (
+            (1 if u in protected_set else 0)
+            + len(req_indices_by_nid.get(u, ()))
+            + len(wt_indices_by_nid.get(u, ()))
+        )
+
+    folds: list[NttSubdagFold] = []
+    absorbed_choices: set[int] = set()
+    consumed_req_indices: set[int] = set()
+    consumed_wt_indices: set[int] = set()
+    visited_internal: set[int] = set()
+
+    # Traverse in reverse topological order so maximal outer ADD/XOR roots are processed first.
+    for node in reversed(ordered):
+        root = node.nid
+        kind = node.op
+        if kind not in ("ADD", "XOR") or root in visited_internal:
+            continue
+
+        # Collect maximal associative `kind`-tree rooted at `root`.
+        fold_choices: list[int] = []
+        seen_choices: set[int] = set()
+        residuals: list[int] = []
+        const_acc = 0
+        internal_nodes: list[int] = []
+
+        stack = [node.args[1], node.args[0]]
+        while stack:
+            u = stack.pop()
+            unode = nodes[u]
+            if unode.op == "CONST" and type(unode.data) in (int, bool):
+                iv = int(unode.data)
+                if kind == "ADD":
+                    const_acc += iv
+                elif iv >= 0:
+                    const_acc ^= iv
+                else:
+                    residuals.append(u)
+            elif (
+                unode.op == kind
+                and len(dag_consumers[u]) == 1
+                and _root_use_count(u) == 0
+                and u not in visited_internal
+            ):
+                internal_nodes.append(u)
+                stack.append(unode.args[1])
+                stack.append(unode.args[0])
+            elif (
+                unode.op == "CHOOSE"
+                and u in exclusive_choice_parent
+                and u not in seen_choices
+                and u not in absorbed_choices
+            ):
+                seen_choices.add(u)
+                fold_choices.append(u)
+            else:
+                residuals.append(u)
+
+        if len(fold_choices) < min_fold_choices:
+            continue
+
+        # If there are residual operands, ensure regrouping is strictly associative (integer-valued).
+        if residuals and not all(_is_known_int_node(nodes, r) for r in residuals):
+            continue
+
+        # Evaluate per-choice unary distributions and check dense transform budget.
+        is_pure_top = (
+            not residuals
+            and root == output_nid
+            and len(req_indices_by_nid) <= sum(len(unary_req_idx.get(c, ())) for c in fold_choices)
+        )
+        span_budget = 2**21 if is_pure_top else 2**18
+
+        kept_choices: list[int] = []
+        kept_arrays: list[tuple[int, ...]] = []
+        total_offset = const_acc
+        prior_prod = 1
+        mass_bound = 1
+        total_span = 0
+        any_unary = False
+
+        for cid in fold_choices:
+            parsed = _eval_choice_distribution(cid, kind)
+            if parsed is None:
+                residuals.append(cid)
+                continue
+            off, arr, prior_m, mass_s, had_u = parsed
+            # Dense budget check before absorbing `cid`.
+            if kind == "ADD":
+                next_span = total_span + len(arr)
+                if next_span > span_budget:
+                    residuals.append(cid)
+                    continue
+                total_span = next_span
+                total_offset += off
+            else:
+                next_span = max(total_span, len(arr))
+                if next_span > span_budget:
+                    residuals.append(cid)
+                    continue
+                total_span = next_span
+            kept_choices.append(cid)
+            kept_arrays.append(arr)
+            prior_prod *= prior_m
+            mass_bound *= mass_s
+            any_unary = any_unary or had_u
+
+        if len(kept_choices) < min_fold_choices:
+            continue
+        if residuals and not all(_is_known_int_node(nodes, r) for r in residuals):
+            continue
+
+        if mass_bound == 0:
+            out_span = 1
+        elif kind == "ADD":
+            out_span = sum(len(a) - 1 for a in kept_arrays) + 1
+        else:
+            max_len = max(len(a) for a in kept_arrays)
+            size = 1
+            while size < max_len:
+                size <<= 1
+            out_span = size
+
+        visited_internal.update(internal_nodes)
+        absorbed_choices.update(kept_choices)
+        for cid in kept_choices:
+            consumed_req_indices.update(unary_req_idx.get(cid, ()))
+            consumed_wt_indices.update(unary_wt_idx.get(cid, ()))
+
+        if not residuals:
+            fold = NttSubdagFold(
+                kind=kind,
+                root_nid=root,
+                choice_nids=tuple(kept_choices),
+                arrays=tuple(kept_arrays),
+                const_offset=total_offset,
+                prior_product=prior_prod,
+                total_mass_bound=mass_bound,
+                out_span=out_span,
+                has_unary_filters=any_unary,
+            )
+            nodes[root] = Node(root, "NTT_FOLD", (), fold, nodes[root].name)
+            folds.append(fold)
+        else:
+            fold_nid = len(nodes)
+            fold = NttSubdagFold(
+                kind=kind,
+                root_nid=fold_nid,
+                choice_nids=tuple(kept_choices),
+                arrays=tuple(kept_arrays),
+                const_offset=total_offset,
+                prior_product=prior_prod,
+                total_mass_bound=mass_bound,
+                out_span=out_span,
+                has_unary_filters=any_unary,
+            )
+            nodes.append(Node(fold_nid, "NTT_FOLD", (), fold))
+            acc_nid = fold_nid
+            for r_nid in residuals[:-1]:
+                new_id = len(nodes)
+                nodes.append(Node(new_id, kind, (acc_nid, r_nid)))
+                acc_nid = new_id
+            nodes[root] = Node(root, kind, (acc_nid, residuals[-1]), None, nodes[root].name)
+            folds.append(fold)
+
+    if not folds:
+        return nodes, requires, weights, (), set()
+
+    new_requires = [r for i, r in enumerate(requires) if i not in consumed_req_indices]
+    new_weights = [w for i, w in enumerate(weights) if i not in consumed_wt_indices]
+    return nodes, new_requires, new_weights, tuple(folds), absorbed_choices
+
+
+def _simulate_factored_metrics(
+    steps: Sequence[Step],
+    nodes: Sequence[Node],
+    node_bits: dict[int, float],
+) -> tuple[float, float, int]:
+    """Estimate `(peak_bits, total_work_bits, peak_components)` for exact dynamic factored frontiers."""
+    const_nids = {n.nid for n in nodes if n.op == "CONST"}
+    groups: list[set[int]] = []
+    peak_bits = 0.0
+    step_bits: list[float] = []
+    peak_comps = 1
+
+    def _current_bits() -> float:
+        if not groups:
+            return 0.0
+        g_bits = [sum(node_bits.get(v, 1.0) for v in g) for g in groups if g]
+        return log2_sum_exp2(g_bits) if g_bits else 0.0
+
+    for step in steps:
+        kind = step.kind
+        if kind == "CONST":
+            continue
+        if kind in ("CHOOSE", "NTT_FOLD", "DECIDE"):
+            if step.nid in step.drop_after:
+                cur = log2_sum_exp2(
+                    [sum(node_bits.get(v, 1.0) for v in g) for g in groups if g]
+                    + [node_bits.get(step.nid, 1.0)]
+                )
+            else:
+                groups.append({step.nid})
+                cur = _current_bits()
+            if cur > peak_bits:
+                peak_bits = cur
+            step_bits.append(cur)
+            if len(groups) > peak_comps:
+                peak_comps = len(groups)
+            continue
+
+        reads = [a for a in _step_reads(kind, step.nid, nodes) if a not in const_nids]
+        touched_idx = [i for i, g in enumerate(groups) if any(r in g for r in reads)]
+        merged: set[int] = set()
+        for i in reversed(touched_idx):
+            merged.update(groups.pop(i))
+        writes = _step_writes(kind, step.nid)
+        if writes is not None and writes not in step.drop_after:
+            merged.add(writes)
+        if merged:
+            # Record pre-drop join peak
+            groups.append(merged)
+            cur = _current_bits()
+            if cur > peak_bits:
+                peak_bits = cur
+            step_bits.append(cur)
+            # Apply drops
+            for d in step.drop_after:
+                merged.discard(d)
+            if not merged:
+                groups.pop()
+        else:
+            step_bits.append(_current_bits())
+        # Also remove any drop_after from other groups
+        if step.drop_after:
+            drop_set = set(step.drop_after)
+            groups = [g - drop_set for g in groups]
+            groups = [g for g in groups if g]
+        if len(groups) > peak_comps:
+            peak_comps = len(groups)
+
+    total_work = log2_sum_exp2(step_bits) if step_bits else 0.0
+    return peak_bits, total_work, peak_comps
 
 
 def compile_program(
@@ -556,14 +1341,51 @@ def compile_program(
     use_abelian_pass: bool = True,
     use_geometric_planner: bool = True,
     keep_assignments: bool = False,
+    extra_protected_roots: Sequence[int] = (),
+    planner: str = "auto",
+    backend: str = "auto",
+    preprocess: bool | str = "auto",
+    trials: int = 64,
+    radius: int = 3,
+    seed: int = 0,
+    planning_budget_ms: float | None = None,
 ) -> CompiledPlan:
     """Compile a `TracedProgram` into a liveness-scheduled frontier-DP `CompiledPlan`."""
+    if planner not in VALID_PLANNERS:
+        raise ValueError(
+            f"Unknown planner {planner!r}. Choose from {', '.join(VALID_PLANNERS)}"
+        )
+    if backend not in VALID_BACKENDS:
+        raise ValueError(
+            f"Unknown backend {backend!r}. Choose from {', '.join(VALID_BACKENDS)}"
+        )
+    if type(trials) is not int or trials < 1:
+        raise ValueError("trials must be a positive integer")
+    if type(radius) is not int or radius < 1:
+        raise ValueError("radius must be a positive integer")
+    if planning_budget_ms is not None and (
+        isinstance(planning_budget_ms, bool)
+        or not isinstance(planning_budget_ms, (int, float))
+        or not math.isfinite(planning_budget_ms)
+        or planning_budget_ms <= 0.0
+    ):
+        raise ValueError("planning_budget_ms must be a positive finite number or None")
+
+    if not use_geometric_planner and planner == "auto":
+        effective_planner = "trace"
+    elif planner == "none":
+        effective_planner = "trace"
+    else:
+        effective_planner = planner
+
+    t_plan_start = time.perf_counter()
     if use_abelian_pass:
-        nodes, requires, eliminated_abelian = _apply_abelian_coset_pass(prog)
+        nodes, requires, eliminated_abelian, abelian_meta = _apply_abelian_coset_pass(prog)
     else:
         nodes = list(prog.nodes)
         requires = list(prog.requires)
         eliminated_abelian = ()
+        abelian_meta = _AbelianPassMeta()
 
     weights = list(prog.weights)
     uniform_sizes = []
@@ -578,12 +1400,71 @@ def compile_program(
             weights.append(len(nodes))
             nodes.append(Node(len(nodes), "PRIOR", (v,), lookup))
 
+    has_any_decisions = any(n.op == "DECIDE" for n in nodes)
+    ntt_folds: tuple[NttSubdagFold, ...] = ()
+    absorbed_choices: set[int] = set()
+    if not keep_assignments and not has_any_decisions:
+        nodes, requires, weights, ntt_folds, absorbed_choices = _collapse_ntt_subdags(
+            nodes,
+            requires,
+            weights,
+            output_nid=prog.output_nid if keep_output else None,
+            extra_protected_roots=extra_protected_roots,
+        )
+
+    # 0. Exact pre-contraction preprocessing (constant folding, AC-3, unit prop, equivalence merge)
+    eff_output_nid = prog.output_nid
+    eff_output_structure = prog.output_structure
+    preprocess_summary = ""
+    preprocess_unsat = False
+    preprocess_prior_ratio = Fraction(1)
+    preprocess_components = 1
+
+    if preprocess not in (True, False, "auto"):
+        raise ValueError("preprocess must be True, False, or 'auto'")
+    if preprocess and not has_any_decisions and not extra_protected_roots and requires:
+        from twofoil.preprocess import preprocess_program
+
+        residual_traced = replace(
+            prog,
+            nodes=tuple(nodes),
+            requires=tuple(requires),
+            weights=tuple(weights),
+            output_nid=eff_output_nid,
+            output_structure=eff_output_structure,
+        )
+        pr = preprocess_program(
+            residual_traced,
+            keep_output=keep_output,
+            keep_assignments=keep_assignments,
+            run_unary=(preprocess is True),
+        )
+        preprocess_components = pr.num_components
+        preprocess_unsat = pr.is_unsat
+        if pr.modified:
+            preprocess_summary = pr.summary()
+            nodes = list(pr.program.nodes)
+            requires = list(pr.program.requires)
+            weights = list(pr.program.weights)
+            eff_output_nid = pr.program.output_nid
+            eff_output_structure = pr.program.output_structure
+            if (
+                not pr.is_unsat
+                and pr.original_prior is not None
+                and pr.residual_prior is not None
+                and pr.residual_prior != 0
+            ):
+                preprocess_prior_ratio = Fraction(pr.original_prior) / Fraction(pr.residual_prior)
+
     # 1. Reachability / Dead-Code Elimination
     roots: set[int] = set(requires) | set(weights)
-    if keep_output and prog.output_nid is not None:
-        roots.add(prog.output_nid)
+    if keep_output and eff_output_nid is not None:
+        roots.add(eff_output_nid)
     # Free choices multiply path mass even after their only constraint was eliminated.
-    roots.update(n.nid for n in nodes if n.op in ("CHOOSE", "DECIDE"))
+    roots.update(
+        n.nid for n in nodes
+        if (n.op in ("CHOOSE", "DECIDE") and n.nid not in absorbed_choices) or n.op == "NTT_FOLD"
+    )
     if keep_assignments:
         roots.update(eliminated_abelian)
     ordered = dependency_order(nodes, sorted(roots))
@@ -604,22 +1485,29 @@ def compile_program(
             max_paths *= len(dom)
             has_decisions = True
             branch_nodes.append(u)
+        elif op == "NTT_FOLD":
+            max_paths *= max(1, nodes[u].data.out_span)
+            branch_nodes.append(u)
 
     # 1b. Propagate domain-size / bit-width upper bounds across the DAG.
     node_bits = _estimate_all_node_bits(nodes, ordered)
 
     # 2. Scalable DAG-driven hypergraph & multi-start ordering (no 120-var shutoff)
-    out_keep = prog.output_nid if (keep_output and prog.output_nid in needed) else None
+    out_keep = eff_output_nid if (keep_output and eff_output_nid in needed) else None
     protected_nids: set[int] = set(eliminated_abelian)
     if out_keep is not None:
         protected_nids.add(out_keep)
 
     hyperedges: list[tuple[tuple[int, ...], float]] = []
-    if use_geometric_planner and len(branch_nodes) >= 2:
+    if effective_planner != "trace" and len(branch_nodes) >= 2:
         hyperedges = _build_dag_hypergraph(
             nodes, ordered, needed, requires, weights, node_bits
         )
-        sweep: SweepLayout = geometric_sweep_order(branch_nodes, hyperedges)
+        sweep: SweepLayout = geometric_sweep_order(
+            branch_nodes,
+            hyperedges,
+            refine_perimeter=(effective_planner in ("auto", "geometric", "light", "heavy")),
+        )
     else:
         sweep = SweepLayout(
             positions={u: (float(i), 0.0) for i, u in enumerate(branch_nodes)},
@@ -640,96 +1528,535 @@ def compile_program(
     best_schedule, best_nodes, best_bits = _rematerialize_cheap_ops(
         best_schedule, nodes, node_bits, out_keep, protected_nids
     )
+    selected_planner = "trace"
+    evaluated_candidates: list[tuple[str, float, float, float, int, int]] = []
 
-    if not has_decisions and use_geometric_planner and len(branch_nodes) >= 2:
+    if not has_decisions and effective_planner != "trace" and len(branch_nodes) >= 2:
         branch_bits = {u: node_bits.get(u, 1.0) for u in branch_nodes}
         # Track undirected base orders separately so large-DAG pre-filtering keeps
         # both forward and reversed directions (critical for directed streaming automata).
-        base_orders: list[tuple[int, ...]] = []
+        base_orders: list[tuple[str, tuple[int, ...]]] = []
         seen_base: set[tuple[int, ...]] = set()
 
-        def _add_base(order: tuple[int, ...]) -> None:
+        def _add_base(name: str, order: tuple[int, ...]) -> None:
             if len(order) != len(orig_order):
                 return
             rev = tuple(reversed(order))
             canon = order if order <= rev else rev
             if canon not in seen_base:
                 seen_base.add(canon)
-                base_orders.append(order)
+                base_orders.append((name, order))
 
-        _add_base(orig_order)
-        _add_base(sweep.order)
-        if hyperedges:
-            _add_base(greedy_frontier_order(branch_nodes, hyperedges, node_weights=branch_bits))
-            if sweep.order:
-                _add_base(
-                    greedy_frontier_order(
-                        branch_nodes, hyperedges, node_weights=branch_bits, start=sweep.order[0]
-                    )
+        single_strategy = effective_planner in ("geometric", "gaussian", "greedy", "min_fill")
+        include_trace = (not single_strategy) or (not hyperedges)
+
+        if include_trace:
+            _add_base("trace", orig_order)
+
+        if effective_planner == "geometric":
+            _add_base("geometric", sweep.order)
+        elif effective_planner == "gaussian":
+            if hyperedges:
+                g_res = gaussian_sweep_order(
+                    branch_nodes,
+                    hyperedges,
+                    trials=trials,
+                    radius=radius,
+                    seed=seed,
+                    top_k=4,
                 )
-                if sweep.order[-1] != sweep.order[0]:
+                for idx_g, g_ord in enumerate(g_res.candidates):
+                    _add_base("gaussian" if idx_g == 0 else f"gaussian_{idx_g + 1}", g_ord)
+        elif effective_planner == "greedy":
+            if hyperedges:
+                _add_base(
+                    "greedy",
+                    greedy_frontier_order(branch_nodes, hyperedges, node_weights=branch_bits),
+                )
+        elif effective_planner == "min_fill":
+            if hyperedges:
+                _add_base(
+                    "min_fill",
+                    min_fill_order(branch_nodes, hyperedges, node_weights=branch_bits),
+                )
+        else:
+            # Composite planners: "auto", "light", "heavy"
+            _add_base("geometric", sweep.order)
+            if abelian_meta.trellis_var_order:
+                branch_set = set(branch_nodes)
+                trellis_surviving = [u for u in abelian_meta.trellis_var_order if u in branch_set]
+                if trellis_surviving:
+                    t_set = set(trellis_surviving)
+                    trellis_full = tuple(trellis_surviving + [u for u in branch_nodes if u not in t_set])
+                    _add_base("abelian_trellis", trellis_full)
+            if hyperedges:
+                _add_base("greedy", greedy_frontier_order(branch_nodes, hyperedges, node_weights=branch_bits))
+                if sweep.order:
                     _add_base(
+                        "greedy_sweep_start",
                         greedy_frontier_order(
-                            branch_nodes, hyperedges, node_weights=branch_bits, start=sweep.order[-1]
-                        )
+                            branch_nodes, hyperedges, node_weights=branch_bits, start=sweep.order[0]
+                        ),
                     )
-            _add_base(min_fill_order(branch_nodes, hyperedges, node_weights=branch_bits))
+                    if sweep.order[-1] != sweep.order[0]:
+                        _add_base(
+                            "greedy_sweep_end",
+                            greedy_frontier_order(
+                                branch_nodes, hyperedges, node_weights=branch_bits, start=sweep.order[-1]
+                            ),
+                        )
+                _add_base("min_fill", min_fill_order(branch_nodes, hyperedges, node_weights=branch_bits))
 
-        # Pre-filter undirected base orders by O(n + sum|e|) cut profile on very large DAGs
-        if len(needed) > 3000 and len(base_orders) > 4 and hyperedges:
-            others = base_orders[1:]
-            others.sort(key=lambda o: _cut_profile(o, hyperedges))
-            base_orders = [orig_order, *others[:3]]
+                # Correlated Gaussian sweep candidates (v0.3)
+                if len(branch_nodes) >= 4:
+                    if effective_planner == "heavy":
+                        g_trials = trials
+                        g_top_k = 4
+                    elif effective_planner == "light":
+                        g_trials = min(trials, 24)
+                        g_top_k = 2
+                    else:
+                        if planning_budget_ms is not None:
+                            g_trials = trials
+                        elif len(branch_nodes) <= 10:
+                            g_trials = min(trials, 16)
+                        elif len(branch_nodes) > 400:
+                            g_trials = min(trials, 24)
+                        else:
+                            g_trials = trials
+                        g_top_k = 2
+                    g_res = gaussian_sweep_order(
+                        branch_nodes,
+                        hyperedges,
+                        trials=g_trials,
+                        radius=radius,
+                        seed=seed,
+                        top_k=g_top_k,
+                    )
+                    for idx_g, g_ord in enumerate(g_res.candidates):
+                        _add_base("gaussian" if idx_g == 0 else f"gaussian_{idx_g + 1}", g_ord)
 
-        candidate_orders: list[tuple[int, ...]] = []
-        seen_orders: set[tuple[int, ...]] = {orig_order}
-        for order in base_orders:
-            for oriented in (order, tuple(reversed(order))):
+                # ArcTN-inspired time-budgeted linear-order optimization (v0.4)
+                use_vertex_obj = len(hyperedges) > 1.5 * len(branch_nodes)
+                if effective_planner == "light":
+                    opt_budget = planning_budget_ms if planning_budget_ms is not None else 40.0
+                    edge_budget = opt_budget * (0.6 if use_vertex_obj else 1.0)
+                    opt_res = optimize_linear_order(
+                        branch_nodes,
+                        hyperedges,
+                        initial_orders=[o for _, o in base_orders],
+                        node_weights=branch_bits,
+                        tier="light",
+                        objective="hyperedge",
+                        planning_budget_ms=edge_budget,
+                        seed=seed,
+                        top_k=2 if use_vertex_obj else 3,
+                    )
+                    for idx_o, o_ord in enumerate(opt_res.candidates):
+                        _add_base("light_opt" if idx_o == 0 else f"light_opt_{idx_o + 1}", o_ord)
+                    if use_vertex_obj:
+                        v_res = optimize_linear_order(
+                            branch_nodes,
+                            hyperedges,
+                            initial_orders=[o for _, o in base_orders],
+                            node_weights=branch_bits,
+                            tier="light",
+                            objective="vertex",
+                            planning_budget_ms=opt_budget * 0.4,
+                            seed=seed + 31,
+                            top_k=2,
+                        )
+                        for idx_v, v_ord in enumerate(v_res.candidates):
+                            _add_base("light_vopt" if idx_v == 0 else f"light_vopt_{idx_v + 1}", v_ord)
+                elif effective_planner == "heavy":
+                    opt_budget = planning_budget_ms if planning_budget_ms is not None else 500.0
+                    edge_budget = opt_budget * (0.55 if use_vertex_obj else 1.0)
+                    opt_res = optimize_linear_order(
+                        branch_nodes,
+                        hyperedges,
+                        initial_orders=[o for _, o in base_orders],
+                        node_weights=branch_bits,
+                        tier="heavy",
+                        objective="hyperedge",
+                        planning_budget_ms=edge_budget,
+                        seed=seed,
+                        top_k=3 if use_vertex_obj else 4,
+                    )
+                    for idx_o, o_ord in enumerate(opt_res.candidates):
+                        _add_base("heavy_opt" if idx_o == 0 else f"heavy_opt_{idx_o + 1}", o_ord)
+                    if use_vertex_obj:
+                        v_res = optimize_linear_order(
+                            branch_nodes,
+                            hyperedges,
+                            initial_orders=[o for _, o in base_orders],
+                            node_weights=branch_bits,
+                            tier="heavy",
+                            objective="vertex",
+                            planning_budget_ms=opt_budget * 0.45,
+                            seed=seed + 31,
+                            top_k=3,
+                        )
+                        for idx_v, v_ord in enumerate(v_res.candidates):
+                            _add_base("heavy_vopt" if idx_v == 0 else f"heavy_vopt_{idx_v + 1}", v_ord)
+                else:
+                    # "auto" tier
+                    if planning_budget_ms is not None:
+                        elapsed_ms = (time.perf_counter() - t_plan_start) * 1000.0
+                        rem_ms = max(2.0, planning_budget_ms - elapsed_ms)
+                        auto_tier = "heavy" if planning_budget_ms >= 150.0 else "light"
+                        edge_ms = rem_ms * (0.55 if use_vertex_obj else 1.0)
+                        opt_res = optimize_linear_order(
+                            branch_nodes,
+                            hyperedges,
+                            initial_orders=[o for _, o in base_orders],
+                            node_weights=branch_bits,
+                            tier=auto_tier,
+                            objective="hyperedge",
+                            planning_budget_ms=edge_ms,
+                            seed=seed,
+                            top_k=2 if use_vertex_obj else 3,
+                        )
+                        for idx_o, o_ord in enumerate(opt_res.candidates):
+                            _add_base("optimized" if idx_o == 0 else f"optimized_{idx_o + 1}", o_ord)
+                        if use_vertex_obj and rem_ms > 4.0:
+                            v_res = optimize_linear_order(
+                                branch_nodes,
+                                hyperedges,
+                                initial_orders=[o for _, o in base_orders],
+                                node_weights=branch_bits,
+                                tier=auto_tier,
+                                objective="vertex",
+                                planning_budget_ms=rem_ms * 0.45,
+                                seed=seed + 31,
+                                top_k=2,
+                            )
+                            for idx_v, v_ord in enumerate(v_res.candidates):
+                                _add_base("v_optimized" if idx_v == 0 else f"v_optimized_{idx_v + 1}", v_ord)
+                    elif len(branch_nodes) <= 250:
+                        best_base_cost, best_base_ord = min(
+                            ((_cut_profile(ord_b, hyperedges), ord_b) for _, ord_b in base_orders),
+                            key=lambda item: item[0],
+                        )
+                        _add_base("perimeter_refined", refine_order_local(best_base_ord, hyperedges))
+                        if len(branch_nodes) >= 6 and best_base_cost[0] > 2.0:
+                            opt_obj = "vertex" if use_vertex_obj else "hyperedge"
+                            opt_res = optimize_linear_order(
+                                branch_nodes,
+                                hyperedges,
+                                initial_orders=[o for _, o in base_orders],
+                                node_weights=branch_bits,
+                                tier="light",
+                                objective=opt_obj,
+                                planning_budget_ms=15.0,
+                                seed=seed,
+                                top_k=2,
+                            )
+                            for idx_o, o_ord in enumerate(opt_res.candidates):
+                                _add_base("light_opt" if idx_o == 0 else f"light_opt_{idx_o + 1}", o_ord)
+
+        # Pre-filter undirected base orders by O(n + sum|e|) cut profile on large DAGs
+        if len(needed) > 1500 and len(base_orders) > 7 and hyperedges:
+            def _keep_diverse_top(items: list[tuple[str, tuple[int, ...]]], k: int) -> list[tuple[str, tuple[int, ...]]]:
+                by_edge = sorted(items, key=lambda item: _cut_profile(item[1], hyperedges))
+                kept: list[tuple[str, tuple[int, ...]]] = []
+                seen_k: set[tuple[int, ...]] = set()
+                # Preserve the #1 winner of each distinct planner family before filling by edge cut
+                priority_names = (
+                    "heavy_vopt",
+                    "heavy_opt",
+                    "light_vopt",
+                    "light_opt",
+                    "v_optimized",
+                    "optimized",
+                    "gaussian",
+                    "greedy",
+                )
+                by_name = {item[0]: item for item in items}
+                for pname in priority_names:
+                    item = by_name.get(pname)
+                    if item is not None and item[1] not in seen_k:
+                        seen_k.add(item[1])
+                        kept.append(item)
+                        if len(kept) >= k:
+                            return kept
+                for item in by_edge:
+                    if item[1] not in seen_k:
+                        seen_k.add(item[1])
+                        kept.append(item)
+                        if len(kept) >= k:
+                            break
+                return kept
+
+            if include_trace:
+                base_orders = [base_orders[0], *_keep_diverse_top(base_orders[1:], 6)]
+            else:
+                base_orders = _keep_diverse_top(base_orders, 6)
+
+        candidate_orders: list[tuple[str, tuple[int, ...]]] = []
+        seen_orders: set[tuple[int, ...]] = {orig_order} if include_trace else set()
+        for name, order in base_orders:
+            for cand_name, oriented in ((name, order), (f"{name}_rev", tuple(reversed(order)))):
                 if oriented not in seen_orders:
                     seen_orders.add(oriented)
-                    candidate_orders.append(oriented)
+                    candidate_orders.append((cand_name, oriented))
 
-        if candidate_orders:
-            best_score = _simulate_peak_live(
+        best_score: tuple[float, float, float] | None = None
+        if include_trace:
+            best_score, trace_peak_vars = _simulate_schedule_metrics(
                 best_schedule, best_nodes, out_keep, node_bits=best_bits
             )
-            for cand_order in candidate_orders:
-                prio = {u: i for i, u in enumerate(cand_order)}
-                cand_sched = _build_eager_schedule(
-                    nodes, needed, requires, weights, prio, node_bits=node_bits, output_nid=out_keep
-                )
-                cand_sched, cand_nodes, cand_bits = _rematerialize_cheap_ops(
-                    cand_sched, nodes, node_bits, out_keep, protected_nids
-                )
-                cand_score = _simulate_peak_live(
-                    cand_sched, cand_nodes, out_keep, node_bits=cand_bits
-                )
-                if cand_score < best_score:
-                    best_score = cand_score
-                    best_schedule = cand_sched
-                    best_nodes = cand_nodes
-                    best_bits = cand_bits
+            evaluated_candidates.append(
+                ("trace", best_score[0], best_score[1], best_score[2], trace_peak_vars, len(best_schedule))
+            )
 
-    ntt_fastpath = _detect_ntt_fastpath(
-        nodes, requires, weights, prog.output_nid if keep_output and not has_decisions else None
-    )
+        for cand_name, cand_order in candidate_orders:
+            prio = {u: i for i, u in enumerate(cand_order)}
+            cand_sched = _build_eager_schedule(
+                nodes, needed, requires, weights, prio, node_bits=node_bits, output_nid=out_keep
+            )
+            cand_sched, cand_nodes, cand_bits = _rematerialize_cheap_ops(
+                cand_sched, nodes, node_bits, out_keep, protected_nids
+            )
+            cand_score, cand_peak_vars = _simulate_schedule_metrics(
+                cand_sched, cand_nodes, out_keep, node_bits=cand_bits
+            )
+            evaluated_candidates.append(
+                (cand_name, cand_score[0], cand_score[1], cand_score[2], cand_peak_vars, len(cand_sched))
+            )
+            if best_score is None or cand_score < best_score:
+                best_score = cand_score
+                best_schedule = cand_sched
+                best_nodes = cand_nodes
+                best_bits = cand_bits
+                selected_planner = cand_name
+
+    ntt_fastpath: tuple[str, int, tuple[int, ...]] | None = None
+    if (
+        keep_output
+        and not has_decisions
+        and eff_output_nid is not None
+        and not requires
+        and not weights
+        and len(ntt_folds) == 1
+        and ntt_folds[0].root_nid == eff_output_nid
+        and branch_nodes == [eff_output_nid]
+    ):
+        fold0 = ntt_folds[0]
+        ntt_fastpath = (fold0.kind, fold0.root_nid, fold0.choice_nids)
 
     nodes = best_nodes
     node_bits = best_bits
     schedule = best_schedule
 
     # 4. Exact Liveness Analysis + Bypass-Wire Detection (ATG Section 17)
-    steps, peak_live, peak_bits, bypass_wires = _compute_liveness_and_bypass(
+    steps, peak_live, peak_bits, total_work_bits, total_bit_rent, bypass_wires = _compute_liveness_and_bypass(
         schedule, nodes, out_keep, node_bits=node_bits
     )
     unconstrained_bits = _compute_unconstrained_cut_bits(steps, nodes, bypass_wires)
+
+    # 5. ATG half_perimeter slicing variable ranking (only sliceable CHOOSE nodes)
+    slicing_cands: tuple[SlicingCandidate, ...] = ()
+    if hyperedges and sweep.positions:
+        sliceable_nodes = [
+            u for u in branch_nodes
+            if nodes[u].op == "CHOOSE" and len(nodes[u].data[0]) >= 2
+        ]
+        if sliceable_nodes:
+            peak_nids: tuple[int, ...] = ()
+            for st in steps:
+                writes = st.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "OP")
+                cand = st.live_in + ((st.nid,) if writes and st.nid not in st.in_index else ())
+                if len(cand) == peak_live:
+                    peak_nids = cand
+                    break
+            slicing_cands = select_slicing_variables(
+                sliceable_nodes,
+                hyperedges,
+                sweep.positions,
+                node_bits=node_bits,
+                node_names={u: nodes[u].name for u in sliceable_nodes},
+                peak_vars=peak_nids,
+                limit=8,
+            )
+
+    if evaluated_candidates:
+        evaluated_candidates.sort(key=lambda c: (c[1], c[2], c[3], c[4], c[0]))
+        candidate_plans = tuple(
+            PlannerCandidate(
+                name=cname,
+                peak_cut_bits=p_bits,
+                total_work_bits=w_bits,
+                total_bit_rent=r_bits,
+                peak_live_vars=p_vars,
+                num_steps=n_steps,
+                selected=(cname == selected_planner),
+            )
+            for cname, p_bits, w_bits, r_bits, p_vars, n_steps in evaluated_candidates
+        )
+    else:
+        candidate_plans = (
+            PlannerCandidate(
+                name=selected_planner,
+                peak_cut_bits=round(peak_bits, 9),
+                total_work_bits=round(total_work_bits, 9),
+                total_bit_rent=round(total_bit_rent, 9),
+                peak_live_vars=peak_live,
+                num_steps=len(steps),
+                selected=True,
+            ),
+        )
+
+    # 6. Unified exact backend comparison (frontier DP vs tree decomposition vs factored frontier)
+    value_bits = float(max(64, int(max_paths).bit_length()))
+    frontier_est_states = 2.0 ** min(max(0.0, peak_bits), 60.0)
+    frontier_mem_mb = (
+        frontier_est_states
+        * estimate_frontier_bytes_per_state(max(1, peak_live), value_bits=value_bits)
+    ) / (1024.0 * 1024.0)
+
+    tree_plan_obj: Any = None
+    if not has_decisions and backend in ("auto", "tree", "dense"):
+        n_choices = sum(1 for n in prog.nodes if n.op == "CHOOSE")
+        if backend in ("tree", "dense") or (3 <= n_choices <= 400 and not ntt_fastpath and not preprocess_unsat):
+            from twofoil.treecompiler import compile_tree_program
+
+            tree_plan_obj = compile_tree_program(
+                prog, keep_output=keep_output, keep_assignments=keep_assignments
+            )
+
+    factored_peak_bits, factored_work_bits, factored_comps = _simulate_factored_metrics(
+        steps, nodes, node_bits
+    )
+    factored_est_states = 2.0 ** min(max(0.0, factored_peak_bits), 60.0)
+    factored_mem_mb = (
+        factored_est_states
+        * estimate_frontier_bytes_per_state(max(1, peak_live), value_bits=value_bits)
+    ) / (1024.0 * 1024.0)
+
+    if backend == "tree":
+        if tree_plan_obj is None:
+            raise TypeError("Tree decomposition backend does not support decide() or unhashable domains")
+        selected_backend = "tree"
+    elif backend == "dense":
+        if tree_plan_obj is None or tree_plan_obj.has_poly:
+            raise TypeError("Dense tensor backend does not support decide(), polynomials, or unhashable domains")
+        selected_backend = "dense"
+    elif backend == "native":
+        if has_decisions:
+            raise TypeError("Native frontier backend does not support decide()")
+        selected_backend = "native"
+    elif backend == "factored":
+        if has_decisions:
+            raise TypeError("Factored frontier backend does not support decide()")
+        selected_backend = "factored"
+    elif backend == "circuit":
+        if has_decisions:
+            raise TypeError("Knowledge-compilation circuit backend does not support decide()")
+        selected_backend = "circuit"
+    elif backend == "frontier":
+        selected_backend = "frontier"
+    else:
+        selected_backend = "frontier"
+        if (
+            not has_decisions
+            and not ntt_fastpath
+            and not preprocess_unsat
+            and tree_plan_obj is not None
+            and len(tree_plan_obj.choice_nids) >= 4
+            and tree_plan_obj.treewidth < len(tree_plan_obj.choice_nids) - 1
+            and peak_bits >= 6.0
+            and tree_plan_obj.peak_bag_bits <= peak_bits - 1.5
+        ):
+            selected_backend = "tree"
+        if (
+            not has_decisions
+            and not ntt_fastpath
+            and not preprocess_unsat
+            and factored_comps >= 2
+            and peak_bits >= 6.0
+            and factored_peak_bits <= peak_bits - 1.5
+            and (
+                selected_backend != "tree"
+                or factored_peak_bits < tree_plan_obj.peak_bag_bits - 0.5
+            )
+        ):
+            selected_backend = "factored"
+
+    raw_backends: list[tuple[str, float, float, float, float, str]] = [
+        (
+            "frontier",
+            round(peak_bits, 9),
+            round(total_work_bits, 9),
+            frontier_est_states,
+            frontier_mem_mb,
+            f"planner={selected_planner}, {peak_live} live vars",
+        )
+    ]
+    if tree_plan_obj is not None:
+        t_states = 2.0 ** min(max(0.0, tree_plan_obj.peak_bag_bits), 60.0)
+        raw_backends.append(
+            (
+                "tree",
+                round(tree_plan_obj.peak_bag_bits, 9),
+                round(tree_plan_obj.total_work_bits, 9),
+                t_states,
+                tree_plan_obj.estimate_memory_mb(),
+                f"treewidth={tree_plan_obj.treewidth}, {len(tree_plan_obj.bags)} bags, {tree_plan_obj.method}",
+            )
+        )
+    if not has_decisions and (backend == "factored" or factored_peak_bits < peak_bits - 0.25 or factored_comps > 1):
+        raw_backends.append(
+            (
+                "factored",
+                round(factored_peak_bits, 9),
+                round(factored_work_bits, 9),
+                factored_est_states,
+                factored_mem_mb,
+                f"up to {factored_comps} independent factor(s)",
+            )
+        )
+    if selected_backend == "native":
+        bps = estimate_frontier_bytes_per_state(peak_live, native=True, value_bits=value_bits)
+        raw_backends.append((
+            "native", peak_bits, total_work_bits, frontier_est_states,
+            frontier_est_states * bps / (1024 * 1024), "Rust frontier",
+        ))
+    elif selected_backend == "dense":
+        from twofoil.tensor import compile_dense_plan
+
+        dense = compile_dense_plan(tree_plan_obj, keep_output=keep_output)
+        assert dense is not None
+        raw_backends.append((
+            "dense", dense.peak_bits, dense.total_work_bits, dense.peak_entries,
+            dense.estimate_memory_mb(), f"{len(dense.contractions)} contractions (f64 estimate)",
+        ))
+    elif selected_backend == "circuit":
+        raw_backends.append((
+            "circuit", peak_bits, total_work_bits, frontier_est_states,
+            frontier_mem_mb, "canonical smooth d-DNNF / BDD circuit (O(|C|) repeated queries)",
+        ))
+    raw_backends.sort(key=lambda item: (item[1], item[2], item[0]))
+    backend_candidates = tuple(
+        BackendCandidate(
+            name=bname,
+            peak_width_bits=pw,
+            total_work_bits=tw_b,
+            estimated_states=es,
+            estimated_memory_mb=em,
+            details=det,
+            selected=(bname == selected_backend),
+        )
+        for bname, pw, tw_b, es, em, det in raw_backends
+    )
+
+    planning_time_s = time.perf_counter() - t_plan_start
 
     return CompiledPlan(
         program_name=prog.name,
         nodes=tuple(nodes),
         steps=tuple(steps),
-        output_nid=prog.output_nid,
-        output_structure=prog.output_structure,
+        output_nid=eff_output_nid,
+        output_structure=eff_output_structure,
         keep_output=keep_output,
         peak_live_vars=peak_live,
         peak_cut_bits=peak_bits,
@@ -742,7 +2069,24 @@ def compile_program(
         has_decisions=has_decisions,
         max_possible_paths=max_paths,
         ntt_fastpath=ntt_fastpath,
+        ntt_folds=ntt_folds,
         unconstrained_cut_bits=unconstrained_bits,
+        total_work_bits=total_work_bits,
+        total_bit_rent=total_bit_rent,
+        planning_time_s=planning_time_s,
+        selected_planner=selected_planner,
+        candidate_plans=candidate_plans,
+        geometric_cut_bits=sweep.geometric_cut_bits,
+        slicing_candidates=slicing_cands,
+        abelian_blocks=abelian_meta.num_blocks,
+        abelian_peak_cut_rank=abelian_meta.peak_cut_rank,
+        selected_backend=selected_backend,
+        backend_candidates=backend_candidates,
+        tree_plan=tree_plan_obj,
+        preprocess_summary=preprocess_summary,
+        preprocess_unsat=preprocess_unsat,
+        preprocess_prior_ratio=preprocess_prior_ratio,
+        preprocess_components=preprocess_components,
     )
 
 
@@ -779,7 +2123,7 @@ def _build_dag_hypergraph(
     for node in ordered:
         u = node.nid
         op = node.op
-        if op in ("CHOOSE", "DECIDE"):
+        if op in ("CHOOSE", "DECIDE", "NTT_FOLD"):
             small_deps[u] = (u,)
             first_branch[u] = u
             last_branch[u] = u
@@ -899,7 +2243,7 @@ def _build_eager_schedule(
         op = nodes[u].op
         if op == "CONST":
             const_nodes.append(u)
-        elif op in ("CHOOSE", "DECIDE"):
+        elif op in ("CHOOSE", "DECIDE", "NTT_FOLD"):
             ready_branch.append(u)
         elif sched_indeg[u] == 0:
             init_det.append(u)
@@ -924,7 +2268,7 @@ def _build_eager_schedule(
             if u in computable:
                 continue
             computable.add(u)
-            if u not in scheduled and nodes[u].op not in ("CONST", "CHOOSE", "DECIDE"):
+            if u not in scheduled and nodes[u].op not in ("CONST", "CHOOSE", "DECIDE", "NTT_FOLD"):
                 comp_unsched.add(u)
                 dirty_opt.add(u)
                 for a in unique_deps[u]:
@@ -934,7 +2278,7 @@ def _build_eager_schedule(
                     must_targets.add(u)
             for ch in children[u]:
                 comp_indeg[ch] -= 1
-                if comp_indeg[ch] == 0 and nodes[ch].op not in ("CHOOSE", "DECIDE"):
+                if comp_indeg[ch] == 0 and nodes[ch].op not in ("CHOOSE", "DECIDE", "NTT_FOLD"):
                     queue.append(ch)
 
     def _emit_node(u: int) -> None:
@@ -955,6 +2299,8 @@ def _build_eager_schedule(
             schedule.append(("CHOOSE", u))
         elif op == "DECIDE":
             schedule.append(("DECIDE", u))
+        elif op == "NTT_FOLD":
+            schedule.append(("NTT_FOLD", u))
         else:
             schedule.append(("OP", u))
         for _ in range(req_by_nid.get(u, 0)):
@@ -1138,7 +2484,7 @@ def _rematerialize_cheap_ops(
         write_t: dict[int, int] = {}
         reads_of: dict[int, list[int]] = {}
         for t, (kind, nid) in enumerate(cur_sched):
-            if kind in ("CHOOSE", "DECIDE"):
+            if kind in ("CHOOSE", "DECIDE", "NTT_FOLD"):
                 ep += 1
             epoch[t] = ep
             w = _step_writes(kind, nid)
@@ -1307,7 +2653,7 @@ def _rematerialize_cheap_ops(
 def _step_reads(kind: str, nid: int, nodes: Sequence[Node]) -> tuple[int, ...]:
     if kind in ("REQUIRE", "WEIGHT"):
         return (nid,)
-    if kind in ("CONST", "CHOOSE", "DECIDE"):
+    if kind in ("CONST", "CHOOSE", "DECIDE", "NTT_FOLD"):
         return ()
     return nodes[nid].args
 
@@ -1318,14 +2664,19 @@ def _step_writes(kind: str, nid: int) -> int | None:
     return nid
 
 
-def _simulate_peak_live(
+def _simulate_schedule_metrics(
     schedule: Sequence[tuple[str, int]],
     nodes: Sequence[Node],
     output_nid: int | None,
     *,
     node_bits: dict[int, float] | None = None,
-) -> tuple[float, int, float]:
-    """Return (peak_cut_bits, peak_live_non_const_vars, total_bit_rent) in O(|schedule|) time."""
+) -> tuple[tuple[float, float, float], int]:
+    """Return ((peak_cut_bits, total_work_bits, total_bit_rent), peak_live_vars) in O(|schedule|).
+
+    Scores schedules by:
+        cost(pi) = (max_t B_t, log2(sum_t 2^{B_t}), sum_t B_t)
+    where B_t = sum_{v in F_t} log2(|D_v|).
+    """
     if node_bits is None:
         node_bits = _estimate_all_node_bits(nodes)
 
@@ -1346,16 +2697,19 @@ def _simulate_peak_live(
     peak_bits = 0.0
     peak_vars = 0
     rent_bits = 0.0
+    step_bits: list[float] = []
     for t, (kind, nid) in enumerate(schedule):
         w = _step_writes(kind, nid)
         if w is not None and nodes[w].op != "CONST" and w not in live:
             live.add(w)
             cur_bits += node_bits.get(w, 0.0)
-        if cur_bits > peak_bits:
-            peak_bits = cur_bits
+        b_t = cur_bits if cur_bits > 0.0 else 0.0
+        step_bits.append(b_t)
+        if b_t > peak_bits:
+            peak_bits = b_t
         if len(live) > peak_vars:
             peak_vars = len(live)
-        rent_bits += cur_bits
+        rent_bits += b_t
         # Drop dead newly-written value (never read) and any values with last_use == t
         if w is not None and w in live and last_use.get(w, -1) <= t:
             live.discard(w)
@@ -1364,7 +2718,20 @@ def _simulate_peak_live(
             if v in live:
                 live.discard(v)
                 cur_bits -= node_bits.get(v, 0.0)
-    return round(peak_bits, 9), peak_vars, round(rent_bits, 9)
+    work_bits = log2_sum_exp2(step_bits)
+    return (round(peak_bits, 9), round(work_bits, 9), round(rent_bits, 9)), peak_vars
+
+
+def _simulate_peak_live(
+    schedule: Sequence[tuple[str, int]],
+    nodes: Sequence[Node],
+    output_nid: int | None,
+    *,
+    node_bits: dict[int, float] | None = None,
+) -> tuple[float, float, float]:
+    """Return work-aware schedule cost (peak_cut_bits, total_work_bits, total_bit_rent)."""
+    score, _ = _simulate_schedule_metrics(schedule, nodes, output_nid, node_bits=node_bits)
+    return score
 
 
 def _estimate_node_bits(node: Node) -> float:
@@ -1376,6 +2743,8 @@ def _estimate_node_bits(node: Node) -> float:
     if node.op in ("CHOOSE", "DECIDE"):
         dom = node.data[0]
         return math.log2(max(1, len(dom)))
+    if node.op == "NTT_FOLD":
+        return math.log2(max(1, node.data.out_span))
     if node.op in ("EQ", "NE", "LT", "LE", "GT", "GE", "LAND", "LOR", "LNOT", "AFFINE_BIT"):
         return 1.0
     if node.op == "AFFINE_MOD":
@@ -1419,6 +2788,15 @@ def _estimate_all_node_bits(
                 int_range[u] = (min(ints), max(ints))
             if node.domain_bits is not None:
                 bits[u] = min(bits[u], node.domain_bits)
+            continue
+
+        if op == "NTT_FOLD":
+            fold = node.data
+            bits[u] = math.log2(max(1, fold.out_span))
+            if fold.kind == "ADD":
+                int_range[u] = (fold.const_offset, fold.const_offset + max(1, fold.out_span) - 1)
+            elif fold.const_offset == 0:
+                int_range[u] = (0, max(1, fold.out_span) - 1)
             continue
 
         in_bits = sum(bits.get(a, 0.0) for a in args)
@@ -1568,8 +2946,8 @@ def _compute_liveness_and_bypass(
     output_nid: int | None,
     *,
     node_bits: dict[int, float] | None = None,
-) -> tuple[list[Step], int, float, list[BypassWire]]:
-    """Compute exact per-step live sets, drop masks, and Section 17 bypass wires."""
+) -> tuple[list[Step], int, float, float, float, list[BypassWire]]:
+    """Compute exact per-step live sets, work-aware cost metrics, and Section 17 bypass wires."""
     if node_bits is None:
         node_bits = _estimate_all_node_bits(nodes)
     # Constants never need to live on the frontier state tuple!
@@ -1596,6 +2974,8 @@ def _compute_liveness_and_bypass(
     live: list[int] = []
     peak_live = 0
     peak_bits = 0.0
+    rent_bits = 0.0
+    step_bits: list[float] = []
 
     for t, (kind, nid) in enumerate(schedule):
         live_in = tuple(live)
@@ -1609,6 +2989,8 @@ def _compute_liveness_and_bypass(
         if len(after_write) > peak_live:
             peak_live = len(after_write)
         cur_bits = sum(node_bits.get(v, 0.0) for v in after_write)
+        step_bits.append(cur_bits)
+        rent_bits += cur_bits
         if cur_bits > peak_bits:
             peak_bits = cur_bits
 
@@ -1640,7 +3022,7 @@ def _compute_liveness_and_bypass(
     # steps without being read during that interval.
     branch_prefix = [0]
     for kind, _ in schedule:
-        branch_prefix.append(branch_prefix[-1] + (kind in ("CHOOSE", "DECIDE")))
+        branch_prefix.append(branch_prefix[-1] + (kind in ("CHOOSE", "DECIDE", "NTT_FOLD")))
     bypass_wires: list[BypassWire] = []
     for v, t_start in write_step.items():
         r_list = read_steps.get(v, [])
@@ -1664,7 +3046,8 @@ def _compute_liveness_and_bypass(
                 )
             )
 
-    return steps, peak_live, peak_bits, bypass_wires
+    work_bits = log2_sum_exp2(step_bits)
+    return steps, peak_live, peak_bits, work_bits, rent_bits, bypass_wires
 
 
 def _compute_unconstrained_cut_bits(

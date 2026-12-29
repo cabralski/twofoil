@@ -25,6 +25,60 @@ pip install -e .
 
 Requires Python 3.10+ and **zero runtime dependencies**.
 
+### Optional Rust engine
+
+From a source checkout with Rust and Cargo installed, build the separate
+PyO3 extension in the same Python environment. The build uses maturin.
+
+```sh
+python -m pip install ./rust
+python -c "import twofoil as tw; print(tw.native_info())"
+```
+
+`count()`, `prob()` and `dist()` can run eligible frontier sweeps in Rust.
+The default planner still considers specialized algorithms such as forest
+contraction. Use `return_stats=True` to see which engine ran.
+
+```python
+import twofoil as tw
+
+def dice():
+    a = tw.choose(range(1, 7))
+    b = tw.choose(range(1, 7))
+    tw.require(a + b == 7)
+    return a
+
+with tw.use_native(False):
+    expected = tw.count(dice, backend="frontier")
+
+if tw.native_available():
+    result, stats = tw.count(dice, backend="native", return_stats=True)
+    assert result == expected == 6
+    print(stats.execution_engine)
+
+assert tw.count(dice, backend="dense") == 6
+```
+
+- `backend="frontier"` allows automatic Python fallback. `backend="native"`
+  requires the extension and raises an error for unsupported models. Use
+  integer or Boolean domains, supported arithmetic or lookup tables, and
+  scalar outputs for distributions. General Python callbacks, nested outputs
+  and oversized register values can require fallback.
+- Rust uses checked integer arithmetic and parallel CRT for large bounded
+  counts. `use_crt=False` allows a single arbitrary-precision pass.
+  `prob()` and `dist()` can scale rational weights to integers. Pass
+  `exact=True` for fractions. For parallel count slices, use
+  `slice_vars=["name"]` or `slicing="auto"` with `workers=...`.
+- `backend="dense"` contracts flat tensors for small, densely connected
+  factors. It supports exact counts and fractions, with a Python fallback.
+  Floating-point queries can use Rust's faer matrix multiplication.
+  Dense contraction is opt-in and does not support slicing. Inspect
+  `tw.compile_dense_plan(dice, keep_output=True)` before materializing large factors.
+
+Run [the frontier benchmark](examples/09_native_frontier.py) with
+`python examples/09_native_frontier.py`. It checks equal counts, reports
+median end-to-end times, and measures peak process RSS separately on Linux.
+
 ## Solve a Nonogram
 
 Which of the $2^{60}$ possible boards fits all the clues? Each clue lists the lengths of consecutive runs of filled cells, so `[2, 2]` means two pairs separated by at least one empty cell.
@@ -100,24 +154,26 @@ python examples/08_nested_paths.py --large      # 2,047 junctions, 1,000 steps, 
 ### Queries
 | Verb | Backend / Technique |
 | :--- | :--- |
-| `count(prog, mod=None)` | Sum of path weights. Uses tree contraction or reusable transitions when eligible, otherwise a sweep with bounded CRT or direct arithmetic |
-| `prob(prog, exact=False)` | Probability of satisfying all constraints, including any explicit weight factors |
-| `dist(prog, exact=False)` | Conditional distribution of the return value, with NTT/WHT acceleration for eligible independent folds |
+| `count(prog, mod=None, backend="auto", ...)` | Sum of path weights. Automatically selects Kirchhoff Matrix-Tree (spanning trees), forest contraction, general junction-tree contraction (`backend="tree"`), dynamic factored frontier (`backend="factored"`), reusable transitions, or frontier DP; also supports `backend="native"`, `"dense"`, `"circuit"`, and exact index slicing (`slicing="auto"`, `workers=...`) |
+| `prob(prog, exact=False, backend="auto", ...)` | Probability of satisfying all constraints (including explicit weight factors); supports `backend="auto"\|"frontier"\|"tree"\|"factored"\|"native"\|"dense"\|"circuit"`, Matrix-Tree, forest contraction, and `slicing="auto"` |
+| `dist(prog, exact=False, backend="auto", ...)` | Conditional distribution of the return value, with NTT/WHT acceleration, junction-tree BP (`backend="tree"`), dynamic factored frontiers (`backend="factored"`), knowledge-compiled circuits (`backend="circuit"`), and `slicing="auto"` |
 | `expect(prog)`, `variance(prog)` | Exact mean and population variance as fractions |
 | `cdf(prog, exact=False)` | Ordered mapping from each output to its cumulative probability |
 | `quantile(prog, q)` | First supported output whose cumulative probability reaches $q$, for $0 \le q \le 1$ |
 | `entropy(prog)` | Shannon entropy of the output in bits, as a float |
-| `marginals(prog, exact=False)` | Posterior distribution of each choice by name, sharing one forward-backward computation |
+| `marginals(prog, exact=False, backend="auto")` | Posterior distribution of each choice by name via shared forward-backward, two-pass junction-tree BP (`backend="tree"`), or compiled circuits (`backend="circuit"`) |
 | `joint(prog, names=None, exact=False)` | Posterior over tuples of choice values in requested order, defaulting to trace order |
 | `solve(prog)`, `solutions(prog, limit=None)` | One feasible assignment or a lazy iterator over distinct feasible assignments |
 | `minimize(prog)`, `maximize(prog)` | Optimize the numeric return over all choices and decisions, returning an `Optimum` with `.value` and `.assignment` |
-| `sample(prog, n=1, seed=None)` | Exact independent sampling via forward-backward partition DP |
-| `gf(prog)` | Exact multivariate generating function over the polynomial semiring |
+| `sample(prog, n=1, seed=None, backend="auto")` | Exact independent sampling via forward-backward partition DP, ancestral junction-tree sampling (`backend="tree"`), or compiled circuits (`backend="circuit"`) |
+| `gf(prog, backend="auto", ...)` | Exact multivariate generating function over the polynomial semiring (supports `backend="tree"\|"factored"` and `slicing="auto"`) |
 | `moments(prog, order=2)` | Exact raw moments, mean and variance. Standard deviation, skewness and excess kurtosis use floats |
 | `best(prog)` | Expectimax over chance outcomes and decisions, with one example trajectory |
-| `leakage(prog)` | Floating-point information metrics from an exact joint distribution |
-| `plan(prog)` | Inspect geometric sweep order, cut-width, bypass wires, and ATG perimeter bound |
-| `explain(prog, query=None)` | Print-friendly description of the planned strategy and model size |
+| `leakage(prog, backend="auto")` | Floating-point information metrics from an exact joint distribution (supports `backend="circuit"` and `CompiledCircuit.leakage()` parameter sweeps) |
+| `compile_circuit(prog, keep_output=True, ...)` | Compile once into a canonical smooth d-DNNF / BDD `CompiledCircuit` so repeated `count`, `prob`, `dist`, `marginals`, `sample`, `leakage`, `condition`, `sensitivity`, and `what_if` queries run in linear $O(\|C\|)$ time |
+| `plan(prog, backend="auto", planner="auto", ...)` | Inspect unified backend selection (`backend="auto"\|"frontier"\|"tree"\|"factored"\|"native"\|"dense"\|"circuit"`), candidate planners (`planner="auto"\|"light"\|"heavy"\|"gaussian"\|"geometric"\|"greedy"\|"min_fill"\|"trace"`), preprocessing summary, estimated RAM, bypass wires, abelian trellis cut rank, and ATG bounds |
+| `explain(prog, query=None, backend="auto", ...)` | Print-friendly description of the planned strategy, side-by-side candidate backends and planners, preprocessing reductions, ATG geometric/matroid/Theorem-2.1 bounds (`eps=...`), and model size |
+| `approx_count` / `approx_prob` / `approx_dist` | Opt-in approximate modes (`method="svd"\|"mps"\|"rb_is"\|"rb_smc"`): SVD-truncated frontier, bond-bounded MPS (`mps_count`/`mps_prob`/`mps_dist`, gated by ATG Theorem 2.1), and Rao–Blackwellized IS / SMC / collapsed Gibbs (`rb_importance_sample`, `rb_smc`, `rb_collapsed_gibbs`, `select_exact_cutset`) |
 
 ### Inference and search
 
@@ -145,9 +201,12 @@ print(list(tw.solutions(model, limit=2)))
 - Search and optimization consider positive-mass assignments. Weights do not scale the objective. Both optimizers control every variable regardless of `decide(mode=...)`. Use `best()` to average chance outcomes and respect decision modes.
 - An infeasible model gives `None` from `solve()`, an empty iterator from `solutions()`, and empty distributions. Optimizers, scalar statistics and positive-size sampling raise `ValueError`.
 - Distribution keys use tuples for nested lists. Samples preserve lists. A full joint distribution can grow exponentially. Pass selected names to `joint()` or use `marginals()` for individual probabilities.
-- `explain()` traces and plans without running the model's table functions. It defaults to `best` for decisions, `dist` for a return value, and `count` otherwise. Set `query` to one of those names or `prob`, `sample`, `marginals`, `solve`, `minimize`, `maximize`. Frontier width is a heuristic estimate. The path count precedes pruning.
+- `explain()` traces and plans without running the model's table functions. It defaults to `best` for decisions, `dist` for a return value, and `count` otherwise. Set `query` to one of those names or `prob`, `sample`, `marginals`, `solve`, `minimize`, `maximize`. Frontier width is a heuristic estimate. The path count precedes pruning. Pass `return_stats=True` to execution queries (`count`, `prob`, `dist`, `joint`, `marginals`, `sample`, `gf`, `best`, `minimize`, `maximize`) to receive `(result, ExecutionStats)` with planning/execution time, peak actual frontier states, expanded states, and merged states.
+- For graph reliability (`twofoil.graph`), call `tw.graph.order_edges(edges, terminals=(src, dst))` before `edge_choices()` and `require_connected()` to optimize streaming edge order under the exact active-vertex Bell-number frontier scorer (`tw.graph.score_edge_order()`). Use `tw.graph.require_spanning_tree(edges, active_edges)` for exact spanning-tree constraints, which automatically dispatches pure `count()`, `prob()`, and `marginals()` queries to an $O(|V|^3)$ Kirchhoff Matrix-Tree determinant fastpath while `explain()` reports ATG Appendix B `matroid_capacity` bounds.
 
 Run `python -m pytest` with the `dev` extra installed. The differential tests compare optimized queries with an independent interpreter on 1,000 small models. Reproduce an individual seed with `python -m pytest 'tests/test_reference.py::test_model[42]'`.
+
+Run the [continuous benchmark suite](benchmarks/README.md) with `python -m benchmarks.suite --group all --repeats 5 --measure-rss` to reproduce timing, peak actual frontier entries, separate-subprocess RSS, knowledge-compilation amortization, approximate errors, `hard/` brickwall cut-width limits, and optional external solver comparisons (OR-Tools CP-SAT, SharpSAT-TD / d4, cotengra, Dice).
 
 ---
 
@@ -261,7 +320,7 @@ print(tw.matroid_capacity([[1.0], [1.0]], [[0.0], [1.0]], trials=4000, seed=0))
 ## Compiler Architecture (ATG Passes)
 
 1. **Abelian Coset / Successive-Digit Pass** (*ATG Appendix A, Lemma A.4*) — detects binary equality and inequality, packed bit equalities, XOR, and modular linear constraints. It decodes forced choices and revisits guards after each round of elimination.
-2. **Multi-Start & Planar Geometric Sweep Planner** (*ATG §2, Integrating the Cut Bounds*) — builds a linear-time bit-weighted hypergraph (capturing both small-support constraints and streaming automaton chains), compares trace, reverse-trace, 2D spectral sweep, greedy min-frontier-increase, and min-fill/min-degree orders by propagated bit-width (including optional `table(..., domain_bits=..., domain_size=...)` annotations), and reports the convex-hull half-perimeter lower bound.
+2. **Multi-Start, Gaussian Sweep & Time-Budgeted Linear-Order Planner** (*ATG §2, Gaspers Gaussian Sweeps, ArcTN*) — builds a linear-time bit-weighted hypergraph (capturing both small-support constraints and streaming automaton chains), evaluates trace, reverse-trace, 2D spectral/half-perimeter sweep, greedy min-frontier-increase, min-fill/min-degree, correlated primal-shell Gaussian sweeps (`twofoil.gaussian`), and time-budgeted linear-order optimization (`twofoil.optimizer`: randomized greedy, $O(\text{deg})$ adjacent swaps, bottleneck relocation, block reversals, exact two-pass Held-Karp window DP, simulated annealing, and parallel tempering with adaptive stopping), selectable via `planner="auto" | "light" | "heavy" | "gaussian" | "geometric" | "greedy" | "min_fill" | "trace"` and `planning_budget_ms=...`, scored by work-aware schedule cost $(\max_t B_t,\; \log_2 \sum_t 2^{B_t},\; \sum_t B_t)$ on the full DAG simulator. For graph streaming, `tw.graph.order_edges()` optimizes edge order pre-trace via greedy, 2D spectral, Gaussian sweeps, and local refinement scored by exact active-vertex Bell-number frontier bounds.
 3. **CSE, Demand-Driven Pruning, Liveness & Bypass-Wire Factoring** (*ATG §17*) — deduplicates pure built-in ops during tracing, fires `require`/`weight` cones as early as possible while deferring or rematerializing cheap derived ops just-in-time so they do not bloat the frontier, immediately projects out dead variables to merge identical states, and factors untouched bypass wires out of inner forward phases while memoizing identical active boundaries.
 4. **NTT / WHT Local Diagonalization + CRT** (*ATG Appendix A, p. 93*) — evaluates exact counts over NTT-friendly primes (`998244353`, `469762049`, `167772161`, ...) and accelerates independent additive/XOR folds via exact Number Theoretic / Walsh–Hadamard transforms.
 

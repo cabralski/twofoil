@@ -168,7 +168,7 @@ def test_explain_dist_and_count():
     assert "NTT convolution" in report
     assert "100 choices" in report and "501 values" in report
     assert "10^77" in report
-    assert "Frontier DP with CRT" in tw.explain(dice, query="count")
+    assert "Frontier DP with exact integer arithmetic" in tw.explain(dice, query="count")
     assert "direct rational" in tw.explain(lambda: tw.weight(10**30))
     assert "WHT" in tw.explain(_xor_fold)
 

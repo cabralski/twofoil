@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import twofoil as tw
 
@@ -19,6 +20,86 @@ def test_ntt_convolve_and_crt():
     moduli = [p for p, _ in tw.NTT_PRIMES[:5]]
     residues = [big % p for p in moduli]
     assert tw.crt_reconstruct(residues, moduli) == big
+
+
+def test_wide_proth_ntt_primes_and_tiered_selection():
+    from twofoil.ntt import select_ntt_primes
+
+    # Every pre-cooked wide prime must be provably prime via Proth's theorem,
+    # have 2-adic valuation >= 256, and have a verified primitive root.
+    seen_moduli: set[int] = set()
+    for p, g in tw.WIDE_NTT_PRIMES:
+        assert p not in seen_moduli
+        seen_moduli.add(p)
+        phi = p - 1
+        v2 = (phi & -phi).bit_length() - 1
+        k_odd = phi >> v2
+        assert v2 >= 256
+        assert 0 < k_odd < (1 << v2)
+        # Proth's theorem witness: g^((p - 1) // 2) == -1 (mod p) proves p is prime.
+        assert pow(g, phi >> 1, p) == p - 1
+        assert pow(g, phi, p) == 1
+        # Verify g is a true primitive root by checking every prime factor of phi.
+        factors = [2]
+        n = k_odd
+        d = 3
+        while d * d <= n:
+            if n % d == 0:
+                factors.append(d)
+                while n % d == 0:
+                    n //= d
+            d += 2
+        if n > 1:
+            factors.append(n)
+        assert all(pow(g, phi // f, p) != 1 for f in factors)
+        # Smoke-test convolution over each wide prime.
+        assert tw.ntt_convolve([1, 2, 3], [4, 5], mod=p, root=g) == [4, 13, 22, 15]
+
+    # Small counts (<= 115 bits) stay on 30-bit NTT_PRIMES, including boundaries.
+    assert select_ntt_primes(0) == [tw.NTT_PRIMES[0]]
+    assert select_ntt_primes(1) == [tw.NTT_PRIMES[0]]
+    tier_limit = math.prod(p for p, _ in tw.NTT_PRIMES[:4])
+    assert select_ntt_primes(tier_limit - 1) == list(tw.NTT_PRIMES[:4])
+    assert select_ntt_primes(tier_limit) == [tw.WIDE_NTT_PRIMES[0]]
+    small = select_ntt_primes(10**25)
+    assert all(pair in tw.NTT_PRIMES[:4] for pair in small)
+    assert math.prod(p for p, _ in small) > 10**25
+
+    # Medium-large counts (e.g. 200 bits) collapse to a single 256-bit Proth prime.
+    single_wide = select_ntt_primes(1 << 200)
+    assert single_wide == [tw.WIDE_NTT_PRIMES[0]]
+
+    # Multi-wide counts (> 263 bits) use WIDE_NTT_PRIMES and reconstruct exactly.
+    huge = (1 << 600) + 12345678901234567890123456789
+    wide_sel = select_ntt_primes(huge)
+    assert len(wide_sel) == 3
+    assert wide_sel == list(tw.WIDE_NTT_PRIMES[:3])
+    moduli = [p for p, _ in wide_sel]
+    assert tw.crt_reconstruct([huge % p for p in moduli], moduli) == huge
+
+    # Beyond the 8 pre-cooked primes (~2,118 bits), dynamic Proth generation extends cleanly.
+    massive = (1 << 2400) + 987654321
+    dyn_sel = select_ntt_primes(massive)
+    assert len(dyn_sel) > len(tw.WIDE_NTT_PRIMES)
+    assert math.prod(p for p, _ in dyn_sel) > massive
+    for p, g in dyn_sel[len(tw.WIDE_NTT_PRIMES):]:
+        phi = p - 1
+        assert pow(g, phi >> 1, p) == p - 1
+    dyn_moduli = [p for p, _ in dyn_sel]
+    assert tw.crt_reconstruct([massive % p for p in dyn_moduli], dyn_moduli) == massive
+
+    # End-to-end exact NTT fastpath distribution on 200 dice (517-bit counts).
+    def two_hundred_d6():
+        total = 0
+        for _ in range(200):
+            total = total + tw.choose(range(1, 7))
+        return total
+
+    d = tw.dist(two_hundred_d6, exact=True)
+    assert d[200] == Fraction(1, 6**200)
+    assert d[1200] == Fraction(1, 6**200)
+    assert d[201] == Fraction(200, 6**200)
+    assert sum(d.values()) == Fraction(1)
 
 
 def test_wht_xor_convolution():

@@ -7,10 +7,11 @@ of additive / XOR group constraints share the same fast integer backend.
 
 from __future__ import annotations
 
+import math
 from typing import Sequence
 
 # Primes p = k * 2^m + 1 with primitive root g and large 2-adic valuation m >= 21.
-# Each product of 3-4 primes exceeds 2^110, easily handling astronomical path counts.
+# Kept 32-bit clean for small counts and potential native u64 backends.
 NTT_PRIMES: tuple[tuple[int, int], ...] = (
     (998_244_353, 3),      # 119 * 2^23 + 1
     (469_762_049, 3),      # 7 * 2^26 + 1
@@ -21,6 +22,29 @@ NTT_PRIMES: tuple[tuple[int, int], ...] = (
     (2_281_701_377, 3),    # 17 * 2^27 + 1
     (3_221_225_473, 5),    # 3 * 2^30 + 1
 )
+
+# Verified ~256-bit Proth primes p = k * 2^m + 1 (k odd, k < 2^m, m >= 256) with
+# primitive roots g. Each is provably prime by Proth's theorem: g^((p-1)//2) == -1 (mod p).
+# In pure Python, using fewer ~256-bit primes reduces interpreter loop overhead by ~3-4x
+# on large-count (>115-bit) NTT/CRT workloads compared to many 30-bit passes.
+# Together these 8 primes cover counts up to ~2^2118 without dynamic prime generation.
+WIDE_NTT_PRIMES: tuple[tuple[int, int], ...] = (
+    ((51 << 257) + 1, 11),    # 263 bits, v2 = 257
+    ((65 << 257) + 1, 6),     # 264 bits, v2 = 257
+    ((207 << 256) + 1, 5),    # 264 bits, v2 = 256
+    ((291 << 256) + 1, 10),   # 265 bits, v2 = 256
+    ((239 << 257) + 1, 3),    # 265 bits, v2 = 257
+    ((553 << 256) + 1, 3),    # 266 bits, v2 = 256
+    ((565 << 256) + 1, 3),    # 266 bits, v2 = 256
+    ((293 << 257) + 1, 3),    # 266 bits, v2 = 257
+)
+
+# Switch from 30-bit primes to ~256-bit Proth primes once >4 small primes (~115 bits)
+# would be required; 1-4 small primes remain faster for small/medium counts.
+_SMALL_NTT_TIER_LIMIT: int = math.prod(p for p, _ in NTT_PRIMES[:4])
+_PROTH_SHIFT: int = 256
+_EXTRA_WIDE_NTT_PRIMES: list[tuple[int, int]] = []
+_NEXT_PROTH_K: int = 587  # WIDE_NTT_PRIMES[-1][0] == (586 << 256) + 1
 
 
 def _bit_reverse_permute(a: list[int]) -> None:
@@ -108,9 +132,17 @@ def ntt_convolve_many(
     if any(len(arr) == 0 for arr in arrays):
         return []
     out_len = sum(len(arr) - 1 for arr in arrays) + 1
-    size = 1
-    while size < out_len:
-        size <<= 1
+    size = 1 << (out_len - 1).bit_length()
+    if (mod - 1) % size:
+        raise ValueError(f"NTT length {size} does not divide mod - 1 ({mod - 1})")
+    if 1 < mod < (1 << 62) and out_len >= 16:
+        from twofoil.native import get_native_module
+
+        native_mod = get_native_module()
+        if native_mod is not None and all(
+            all(type(x) is int and 0 <= x < (1 << 62) for x in arr) for arr in arrays
+        ):
+            return native_mod.ntt_convolve_many_u64([list(a) for a in arrays], mod, root % mod)
     # Deduplicate identical distributions so tensor powers T^{\otimes k} take 1 NTT + pow(..., k, mod)
     counts: dict[tuple[int, ...], int] = {}
     for arr in arrays:
@@ -221,70 +253,88 @@ def crt_reconstruct(residues: Sequence[int], moduli: Sequence[int], *, signed: b
 
 
 def select_ntt_primes(max_abs_value: int) -> list[tuple[int, int]]:
-    """Select enough NTT-friendly primes so their product exceeds `max_abs_value`."""
+    """Select enough NTT-friendly primes so their product exceeds `max_abs_value`.
+
+    Uses 1-4 30-bit primes from `NTT_PRIMES` for counts up to ~115 bits, then
+    switches to ~256-bit Proth primes from `WIDE_NTT_PRIMES` (extending via
+    deterministic Proth primality testing beyond ~2,118 bits).
+    """
+    target = max(2, max_abs_value + 1)
     chosen: list[tuple[int, int]] = []
     prod = 1
-    target = max(2, max_abs_value + 1)
-    for prime, root in NTT_PRIMES:
+    if target <= _SMALL_NTT_TIER_LIMIT:
+        for prime, root in NTT_PRIMES[:4]:
+            chosen.append((prime, root))
+            prod *= prime
+            if prod >= target:
+                return chosen
+        return chosen  # pragma: no cover
+
+    for prime, root in WIDE_NTT_PRIMES:
         chosen.append((prime, root))
         prod *= prime
         if prod >= target:
             return chosen
-    # Dynamically generate extra NTT-friendly primes if someone has >250-bit counts.
-    k = 1
-    shift = 24
+
+    for prime, root in _EXTRA_WIDE_NTT_PRIMES:
+        chosen.append((prime, root))
+        prod *= prime
+        if prod >= target:
+            return chosen
+
+    global _NEXT_PROTH_K
     while prod < target:
-        cand = (k << shift) + 1
-        k += 1
-        if cand <= chosen[-1][0]:
-            continue
-        if _is_probable_prime(cand):
-            root = _find_primitive_root(cand)
-            chosen.append((cand, root))
+        k = _NEXT_PROTH_K
+        _NEXT_PROTH_K += 1
+        if k >= (1 << _PROTH_SHIFT):  # pragma: no cover
+            raise OverflowError("Exhausted 256-bit Proth prime search space")
+        cand = (k << _PROTH_SHIFT) + 1
+        if _is_proth_prime(cand):
+            root = _find_proth_primitive_root(cand, k)
+            pair = (cand, root)
+            _EXTRA_WIDE_NTT_PRIMES.append(pair)
+            chosen.append(pair)
             prod *= cand
     return chosen
 
 
-def _is_probable_prime(n: int) -> bool:
-    if n < 2:
-        return False
-    small = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
-    for p in small:
-        if n == p:
+_SMALL_TRIAL_PRIMES: tuple[int, ...] = (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47)
+_PROTH_BASES: tuple[int, ...] = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53)
+
+
+def _is_proth_prime(n: int) -> bool:
+    """Deterministic primality test for Proth numbers `n = k * 2^m + 1` with `0 < k < 2^m`.
+
+    By Proth's theorem, `n` is prime if (and for half of all bases, only if)
+    `a^((n - 1) // 2) == -1 (mod n)` for some base `a`.
+    """
+    for sp in _SMALL_TRIAL_PRIMES:
+        if n % sp == 0:
+            return n == sp
+    exp = (n - 1) >> 1
+    for a in _PROTH_BASES:
+        x = pow(a, exp, n)
+        if x == n - 1:
             return True
-        if n % p == 0:
+        if x != 1:
             return False
-    d = n - 1
-    s = 0
-    while d % 2 == 0:
-        d //= 2
-        s += 1
-    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
-        if a % n == 0:
-            continue
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
-        for _ in range(s - 1):
-            x = pow(x, 2, n)
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    return False
 
 
-def _find_primitive_root(p: int) -> int:
+def _find_proth_primitive_root(p: int, k: int) -> int:
+    """Find the smallest primitive root modulo a Proth prime `p = k * 2^m + 1`."""
     phi = p - 1
-    factors: list[int] = []
-    n = phi
-    d = 2
+    factors: list[int] = [2]
+    n = k
+    while n % 2 == 0:
+        n >>= 1
+    d = 3
     while d * d <= n:
         if n % d == 0:
             factors.append(d)
             while n % d == 0:
                 n //= d
-        d += 1 if d == 2 else 2
+        d += 2
     if n > 1:
         factors.append(n)
     for g in range(2, p):

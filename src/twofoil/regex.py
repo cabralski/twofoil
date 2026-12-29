@@ -194,12 +194,15 @@ def compile_dfa(pattern: str, alphabet: Sequence[str]) -> DFA:
                 queue.append(nxt)
             dfa_trans[(cid, sym)] = state_ids[nxt]
 
-    return DFA(
+    raw_dfa = DFA(
         start=0,
         accept=frozenset(dfa_accept),
         transitions=dfa_trans,
         alphabet=frozenset(alpha),
     )
+    from twofoil.compress import minimize_dfa
+
+    return minimize_dfa(raw_dfa)
 
 
 def require_matches(seq: Sequence[Expr], pattern: str, alphabet: Sequence[str]) -> None:
@@ -306,11 +309,22 @@ def require_forbid_any(seq: Sequence[Expr], motifs: Sequence[str], alphabet: Seq
             nxt = goto[cur].get(ch, 0)
             trans[(s, ch)] = -1 if out_bad[nxt] else nxt
 
-    num_states = sum(not bad for bad in out_bad) + 1
-    st: Any = 0
+    from twofoil.compress import minimize_transition_table
+
+    alive_states = {s for s in range(len(goto)) if not out_bad[s]}
+    mini = minimize_transition_table(
+        0,
+        alpha,
+        trans,
+        accept=alive_states,
+        dead_state=-1,
+    )
+    min_trans = mini.transitions
+    num_states = mini.minimal_states + 1
+    st: Any = mini.start
     for idx, ch in enumerate(seq):
         st = table(
-            lambda s, c, t=trans: t.get((s, c), -1),
+            lambda s, c, t=min_trans: t.get((s, c), -1),
             st,
             ch,
             name=f"ac_step_{idx}",
