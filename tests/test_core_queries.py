@@ -8,19 +8,19 @@ from fractions import Fraction
 
 import pytest
 
-import twofoil as foil
+import twofoil as tw
 
 
 def test_count_2d6_sum_7_and_crt_equivalence():
     def prog():
-        a = foil.choose(range(1, 7))
-        b = foil.choose(range(1, 7))
-        foil.require(a + b == 7)
+        a = tw.choose(range(1, 7))
+        b = tw.choose(range(1, 7))
+        tw.require(a + b == 7)
 
-    assert foil.count(prog, use_crt=True) == 6
-    assert foil.count(prog, use_crt=False) == 6
-    assert foil.count(prog, mod=5) == 1
-    assert foil.count(prog, mod=2) == 0
+    assert tw.count(prog, use_crt=True) == 6
+    assert tw.count(prog, use_crt=False) == 6
+    assert tw.count(prog, mod=5) == 1
+    assert tw.count(prog, mod=2) == 0
 
 
 def test_large_exact_count_over_100_rolls():
@@ -28,25 +28,25 @@ def test_large_exact_count_over_100_rolls():
     def sixty_d6():
         total = 0
         for _ in range(60):
-            total = total + foil.choose(range(1, 7))
+            total = total + tw.choose(range(1, 7))
         return total
 
-    assert foil.count(sixty_d6, use_crt=True) == 6**60
-    assert foil.count(sixty_d6, mod=998_244_353) == pow(6, 60, 998_244_353)
+    assert tw.count(sixty_d6, use_crt=True) == 6**60
+    assert tw.count(sixty_d6, mod=998_244_353) == pow(6, 60, 998_244_353)
 
 
 def test_dist_and_ntt_fastpath_exact():
     def ten_d6():
         total = 0
         for _ in range(10):
-            total = total + foil.choose(range(1, 7))
+            total = total + tw.choose(range(1, 7))
         return total
 
-    p = foil.plan(ten_d6, keep_output=True)
+    p = tw.plan(ten_d6, keep_output=True)
     assert p.ntt_fastpath is not None
     assert p.ntt_fastpath[0] == "ADD"
 
-    exact_d = foil.dist(ten_d6, exact=True)
+    exact_d = tw.dist(ten_d6, exact=True)
     assert exact_d[10] == Fraction(1, 6**10)
     assert exact_d[60] == Fraction(1, 6**10)
     assert sum(exact_d.values()) == Fraction(1)
@@ -59,14 +59,14 @@ def test_dist_xor_wht_fastpath():
     def ten_xor():
         acc = 0
         for _ in range(10):
-            acc = acc ^ foil.choose((0, 1, 2, 3), weights=(1, 2, 3, 4))
+            acc = acc ^ tw.choose((0, 1, 2, 3), weights=(1, 2, 3, 4))
         return acc
 
-    p = foil.plan(ten_xor, keep_output=True)
+    p = tw.plan(ten_xor, keep_output=True)
     assert p.ntt_fastpath is not None
     assert p.ntt_fastpath[0] == "XOR"
 
-    d_fast = foil.dist(ten_xor, exact=True)
+    d_fast = tw.dist(ten_xor, exact=True)
     assert sum(d_fast.values()) == Fraction(1)
     # Cross-check against brute force via direct 1-step multiplication
     dist_one = [Fraction(1, 10), Fraction(2, 10), Fraction(3, 10), Fraction(4, 10)]
@@ -85,10 +85,10 @@ def test_moments_dual_number_exact():
     def fifty_d6():
         total = 0
         for _ in range(50):
-            total = total + foil.choose(range(1, 7))
+            total = total + tw.choose(range(1, 7))
         return total
 
-    m = foil.moments(fifty_d6, order=4)
+    m = tw.moments(fifty_d6, order=4)
     # Exact d6: mean = 7/2, var = 35/12, excess kurtosis of 1d6 = -1.2685714... (-444/350)
     assert m.mean == Fraction(50 * 7, 2)
     assert m.variance == Fraction(50 * 35, 12)
@@ -102,35 +102,35 @@ def test_moments_dual_number_exact():
 def test_gf_dyck_paths_catalan():
     def dyck(n_pairs: int):
         def prog():
-            u = foil.symbol("u")
+            u = tw.symbol("u")
             h = 0
             for _ in range(2 * n_pairs):
-                step = foil.choose((-1, 1))
+                step = tw.choose((-1, 1))
                 h = h + step
-                foil.require(h >= 0)
-                with foil.when(step == 1):
-                    foil.weight(u)
-            foil.require(h == 0)
+                tw.require(h >= 0)
+                with tw.when(step == 1):
+                    tw.weight(u)
+            tw.require(h == 0)
         return prog
 
     catalans = [1, 1, 2, 5, 14, 42]
     for n, cn in enumerate(catalans[1:], start=1):
-        poly = foil.gf(dyck(n))
+        poly = tw.gf(dyck(n))
         assert poly.coeff(u=n) == cn
 
 
 def test_gf_multivariate():
     def prog():
-        x = foil.symbol("x")
-        y = foil.symbol("y")
+        x = tw.symbol("x")
+        y = tw.symbol("y")
         for _ in range(3):
-            c = foil.choose((0, 1))
-            with foil.when(c == 0):
-                foil.weight(x)
-            with foil.when(c == 1):
-                foil.weight(y)
+            c = tw.choose((0, 1))
+            with tw.when(c == 0):
+                tw.weight(x)
+            with tw.when(c == 1):
+                tw.weight(y)
 
-    poly = foil.gf(prog)
+    poly = tw.gf(prog)
     # (x + y)^3 = x^3 + 3 x^2 y + 3 x y^2 + y^3
     assert poly.coeff(x=3) == 1
     assert poly.coeff(x=2, y=1) == 3
@@ -141,13 +141,13 @@ def test_gf_multivariate():
 
 def test_sample_exact_distribution_and_constraints():
     def parity_triple():
-        a = foil.choose((0, 1), name="a")
-        b = foil.choose((0, 1), name="b")
-        c = foil.choose((0, 1), name="c")
-        foil.require((a ^ b ^ c) == 0)
+        a = tw.choose((0, 1), name="a")
+        b = tw.choose((0, 1), name="b")
+        c = tw.choose((0, 1), name="c")
+        tw.require((a ^ b ^ c) == 0)
         return (a, b, c)
 
-    samples = foil.sample(parity_triple, n=800, seed=123)
+    samples = tw.sample(parity_triple, n=800, seed=123)
     assert len(samples) == 800
     valid_set = {(0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 0)}
     assert set(samples).issubset(valid_set)
@@ -160,34 +160,34 @@ def test_sample_exact_distribution_and_constraints():
 def test_best_tropical_and_expectimax():
     # Pure tropical optimization: maximize 2*x + 3*y subject to x + y <= 4
     def pure_opt():
-        x = foil.decide(range(5), mode="max", name="x")
-        y = foil.decide(range(5), mode="max", name="y")
-        foil.require(x + y <= 4)
+        x = tw.decide(range(5), mode="max", name="x")
+        y = tw.decide(range(5), mode="max", name="y")
+        tw.require(x + y <= 4)
         return 2 * x + 3 * y
 
-    res = foil.best(pure_opt)
+    res = tw.best(pure_opt)
     assert res.value == Fraction(12)
     assert res.decisions == {"x": 0, "y": 4}
 
     # Expectimax: roll d6, decide whether to keep or reroll once -> EV = (4+5+6)/6 + (3/6)*3.5 = 17/4 = 4.25
     def one_reroll():
-        first = foil.choose(range(1, 7), name="first")
-        reroll = foil.decide((0, 1), mode="max", name="reroll")
-        second = foil.choose(range(1, 7), name="second")
-        return foil.where(reroll == 1, second, first)
+        first = tw.choose(range(1, 7), name="first")
+        reroll = tw.decide((0, 1), mode="max", name="reroll")
+        second = tw.choose(range(1, 7), name="second")
+        return tw.where(reroll == 1, second, first)
 
-    ev = foil.best(one_reroll)
+    ev = tw.best(one_reroll)
     assert ev.value == Fraction(17, 4)
 
 
 def test_leakage_exact_information_flow():
     # Perfect secrecy (one-time pad): 0 bits leaked!
     def otp():
-        s = foil.choose(range(8))
-        k = foil.choose(range(8))
+        s = tw.choose(range(8))
+        k = tw.choose(range(8))
         return (s, s ^ k)
 
-    rep_otp = foil.leakage(otp)
+    rep_otp = tw.leakage(otp)
     assert abs(rep_otp.prior_entropy - 3.0) < 1e-12
     assert abs(rep_otp.shannon_leakage) < 1e-12
     assert abs(rep_otp.min_entropy_leakage) < 1e-12
@@ -195,10 +195,10 @@ def test_leakage_exact_information_flow():
 
     # Leaking only the parity bit of a 3-bit secret: leaks exactly 1.0 bit!
     def parity_leak():
-        s = foil.choose(range(8))
+        s = tw.choose(range(8))
         return (s, s & 1)
 
-    rep_par = foil.leakage(parity_leak)
+    rep_par = tw.leakage(parity_leak)
     assert abs(rep_par.shannon_leakage - 1.0) < 1e-12
     assert abs(rep_par.min_entropy_leakage - 1.0) < 1e-12
     assert abs(rep_par.bayes_vulnerability - 1 / 4) < 1e-12
@@ -206,10 +206,10 @@ def test_leakage_exact_information_flow():
 
 def test_bool_expr_raises_helpful_error():
     def bad():
-        x = foil.choose((0, 1))
+        x = tw.choose((0, 1))
         if x == 1:
             return 1
         return 0
 
     with pytest.raises(TypeError, match="where"):
-        foil.count(bad)
+        tw.count(bad)

@@ -57,104 +57,104 @@ Requires Python 3.10+ and **zero runtime dependencies**.
 
 ### 1. Exact Dice Distribution & 4th Moments ($6^{100}$ paths)
 ```python
-import twofoil as foil
+import twofoil as tw
 
 def hundred_d6():
     total = 0
     for _ in range(100):
-        total = total + foil.choose(range(1, 7))
+        total = total + tw.choose(range(1, 7))
     return total
 
-m = foil.moments(hundred_d6, order=4)
+m = tw.moments(hundred_d6, order=4)
 print(m.mean, m.variance, m.kurtosis)   # Fraction(350, 1), Fraction(1750, 6), -0.01268...
 ```
 
 ### 2. Exact Generating Functions (Catalan Numbers via Dyck Paths)
 ```python
-import twofoil as foil
+import twofoil as tw
 
 def dyck_paths():
-    u = foil.symbol("u")
+    u = tw.symbol("u")
     h = 0
     for _ in range(10):
-        step = foil.choose((-1, 1))
+        step = tw.choose((-1, 1))
         h = h + step
-        foil.require(h >= 0)
-        with foil.when(step == 1):
-            foil.weight(u)
-    foil.require(h == 0)
+        tw.require(h >= 0)
+        with tw.when(step == 1):
+            tw.weight(u)
+    tw.require(h == 0)
 
-print(foil.gf(dyck_paths))   # 42*u^5  (C_5 = 42)
+print(tw.gf(dyck_paths))   # 42*u^5  (C_5 = 42)
 ```
 
 ### 3. Abelian Coset Elimination & Exact Linear-Code Counting
 ```python
-import twofoil as foil
+import twofoil as tw
 
 def hamming_7_4():
-    x = foil.bits.bits(7)
+    x = tw.bits.bits(7)
     H = [
         [1, 0, 1, 0, 1, 0, 1],
         [0, 1, 1, 0, 0, 1, 1],
         [0, 0, 0, 1, 1, 1, 1],
     ]
-    foil.bits.require_parity_checks(x, H)
+    tw.bits.require_parity_checks(x, H)
     return x
 
-print(foil.plan(hamming_7_4))   # eliminates 3 parity bits into deterministic rules (Lemma A.4)
-print(foil.count(hamming_7_4))  # 16
-print(foil.sample(hamming_7_4, n=3, seed=0))
+print(tw.plan(hamming_7_4))   # eliminates 3 parity bits into deterministic rules (Lemma A.4)
+print(tw.count(hamming_7_4))  # 16
+print(tw.sample(hamming_7_4, n=3, seed=0))
 ```
 
 ### 4. Exact Nonogram Counting & Uniform Sampling
 ```python
-import twofoil as foil
+import twofoil as tw
 
 def mini_nonogram():
-    g = foil.grid.make_grid(4, 4, (0, 1))
+    g = tw.grid.make_grid(4, 4, (0, 1))
     row_clues = [[2], [1, 1], [4], [2]]
     col_clues = [[2], [1, 2], [1, 2], [2]]
     for r, clue in enumerate(row_clues):
-        foil.grid.require_runs(foil.grid.row(g, r), clue)
+        tw.grid.require_runs(tw.grid.row(g, r), clue)
     for c, clue in enumerate(col_clues):
-        foil.grid.require_runs(foil.grid.col(g, c), clue)
+        tw.grid.require_runs(tw.grid.col(g, c), clue)
     return g
 
-print("Solutions:", foil.count(mini_nonogram))
-print("Uniform sample:", foil.sample(mini_nonogram, n=1, seed=42)[0])
+print("Solutions:", tw.count(mini_nonogram))
+print("Uniform sample:", tw.sample(mini_nonogram, n=1, seed=42)[0])
 ```
 
 ### 5. Exact Quantitative Information Flow (Wrapped `uint8` Noise)
 ```python
-import twofoil as foil
+import twofoil as tw
 
 def noisy_nibble():
-    secret = foil.choose(range(16))
-    noise = foil.choose((-1, 0, 1), weights=(1, 2, 1))
+    secret = tw.choose(range(16))
+    noise = tw.choose((-1, 0, 1), weights=(1, 2, 1))
     public = (secret + noise) & 0xF
     return (secret, public)
 
-rep = foil.leakage(noisy_nibble)
+rep = tw.leakage(noisy_nibble)
 print(f"Leaked {rep.shannon_leakage:.3f} / {rep.prior_entropy:.3f} bits")
 ```
 
 ### 6. Standalone Arithmetic Tensor Geometry Primitives
 ```python
-import twofoil as foil
+import twofoil as tw
 
 # Half-perimeter of unit equilateral triangle = 3/2 (ATG Section 1.1)
 tri = [(0, 0), (1, 0), (0.5, 3**0.5 / 2)]
-assert abs(foil.half_perimeter(tri) - 1.5) < 1e-12
+assert abs(tw.half_perimeter(tri) - 1.5) < 1e-12
 
 # Theorem 2.1: two-error flattening rank lower bound (Frobenius eps + 2^q wrap-around)
-print(foil.rank_lower_bound(cut_rank=1024, eps=0.1, frac_bits=4, mod_bits=64))
+print(tw.rank_lower_bound(cut_rank=1024, eps=0.1, frac_bits=4, mod_bits=64))
 
 # Theorem A.1: exact Forney-Trott cut rank of an abelian code
 H = [[1, 1, 1]]  # parity code {a ^ b ^ c == 0}
-print(foil.abelian_cut_rank(H, subset=[0], modulus=2))  # 2
+print(tw.abelian_cut_rank(H, subset=[0], modulus=2))  # 2
 
 # Appendix B, Theorem B.1: logistic-matroid capacity of two parallel columns at distance 1 (= 1 bit)
-print(foil.matroid_capacity([[1.0], [1.0]], [[0.0], [1.0]], trials=4000, seed=0))
+print(tw.matroid_capacity([[1.0], [1.0]], [[0.0], [1.0]], trials=4000, seed=0))
 ```
 
 ---
