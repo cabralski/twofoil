@@ -86,6 +86,14 @@ def test_regex_and_forbid_dna():
 
     assert tw.count(start_a_end_b) == 8
 
+    # Multi-motif Aho-Corasick forbid: binary length 6 with neither "00" nor "11" -> only "010101" and "101010"
+    def alternating_only():
+        s = [tw.choose(("0", "1")) for _ in range(6)]
+        tw.regex.require_forbid_any(s, ("00", "11"), ("0", "1"))
+        return s
+
+    assert tw.count(alternating_only) == 2
+
 
 def test_graph_wheatstone_bridge_exact_reliability():
     edges = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)]

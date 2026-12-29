@@ -1,0 +1,20 @@
+# `twofoil` Hard-Case Examples
+
+Every script in this folder solves a non-trivial combinatorial, probabilistic, cryptographic, or graph problem **exactly** (where brute-force enumeration spans $10^{11}$ to $10^{276}$ states) in pure Python.
+
+Run any script directly from the repository root:
+
+```bash
+python examples/01_astronomical_dice_and_expectimax.py
+```
+
+| Script | Problem | Brute-force space | Core `twofoil` / ATG trick |
+| :--- | :--- | :--- | :--- |
+| [showcase.py](showcase.py) | Quick tour of all 8 query modes | up to $6^{100}$ | All-in-one overview |
+| [01_astronomical_dice_and_expectimax.py](01_astronomical_dice_and_expectimax.py) | $200\times(\text{d6}+\text{d4})$ exact tail & 4th moments + 4-round push-your-luck ladder | $24^{200} \approx 10^{276}$ | NTT + multi-prime CRT, dual numbers $\mathbb{Q}[\epsilon]/(\epsilon^5)$, Expectimax |
+| [02_hard_nonogram_and_minesweeper.py](02_hard_nonogram_and_minesweeper.py) | $10\times 6$ Nonogram uniqueness & sampling + exact Minesweeper endgame oracle | $2^{60} \approx 1.15 \times 10^{18}$ | Streaming row/col automata + forward-backward uniform sampling |
+| [03_golay_code_and_spn_crypto.py](03_golay_code_and_spn_crypto.py) | Extended Binary Golay $[24, 12, 8]$ exact weight enumerator $W(z)$ + 3-round SPN differential spectrum | $2^{24}$ code ambient | ATG Lemma A.4 abelian elimination (12/24 vars eliminated!) + Theorem A.1 cut rank |
+| [04_catalan_motzkin_and_partitions.py](04_catalan_motzkin_and_partitions.py) | Length-40 Dyck/Narayana GF ($C_{20}$), length-30 Motzkin ($M_{30}$), US coin-change GF | $3^{30} \approx 2.06 \times 10^{14}$ | Liveness frontier-DP + multivariate polynomial semiring + CRT |
+| [05_dna_construct_design.py](05_dna_construct_design.py) | 48-bp DNA construct: start/stop regex + 7 forbidden motifs + exact 50% GC | $4^{48} \approx 7.9 \times 10^{28}$ | Single Aho-Corasick multi-motif DFA + CRT + exact uniform sampling |
+| [06_grid_network_reliability.py](06_grid_network_reliability.py) | $4\times 6$ grid network exact $s$-$t$ reliability & link-upgrade sensitivity + spanning-tree capacity | $2^{38} \approx 2.75 \times 10^{11}$ | Streaming frontier component partitions + ATG Appendix B logistic-matroid bound |
+| [07_dp_and_side_channel_audit.py](07_dp_and_side_channel_audit.py) | Exact `uint8` wrap-around DP audit, biased Boolean masking side-channel leakage & Theorem 2.1 budgets | Exact joint distributions | Exact `leakage()` QIF + ATG Theorem 2.1 two-error rank bound |

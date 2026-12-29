@@ -159,18 +159,17 @@ def moments(prog: Callable[[], Any] | TracedProgram, *, order: int = 2) -> Momen
     """Compute exact moments E[X], Var[X], skewness, kurtosis via dual numbers Q[eps]/(eps^(k+1))."""
     if order < 1:
         raise ValueError("moments() order must be >= 1")
-    traced = trace(prog)
-    if traced.output_nid is None:
-        raise ValueError("moments() requires the program to return a numeric expression.")
-    compiled = compile_program(traced, keep_output=True)
+    d = dist(prog, exact=True)
+    if not d:
+        raise ValueError("Cannot compute moments for a program with zero valid paths.")
 
     semiring = DualSemiring(order)
-    res = run_forward(
-        compiled,
-        semiring,
-        terminal_weight_fn=lambda x: Dual.exp_linear(x, order),
-    )
-    total_dual: Dual = res.get((), semiring.zero)
+    total_dual = semiring.zero
+    for x, p in d.items():
+        # Exact dual accumulation: sum_x P(X=x) * exp(eps * x) mod eps^(order+1)
+        px = Dual.constant(p, order)
+        total_dual = semiring.add(total_dual, semiring.mul(px, Dual.exp_linear(x, order)))
+
     z0 = total_dual.coeffs[0]
     if z0 == 0:
         raise ValueError("Cannot compute moments for a program with zero valid paths.")

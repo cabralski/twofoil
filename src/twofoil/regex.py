@@ -243,3 +243,63 @@ def require_forbid(seq: Sequence[Expr], motif: str) -> None:
     for idx, ch in enumerate(seq):
         st = table(kmp_step, st, ch, name=f"kmp_step_{idx}")
         require(st != m)
+
+
+def require_forbid_any(seq: Sequence[Expr], motifs: Sequence[str], alphabet: Sequence[str]) -> None:
+    """Forbid ANY substring in `motifs` simultaneously using a single Aho-Corasick DFA.
+
+    Collapses k separate motif constraints into one compact automaton state on the
+    frontier (dramatically reducing cut width compared to k separate KMP states).
+    """
+    clean_motifs = [m for m in motifs if m]
+    if not clean_motifs:
+        return
+    alpha = tuple(dict.fromkeys(alphabet))
+
+    # Build Aho-Corasick trie + failure links + complete transition table
+    goto: list[dict[str, int]] = [{}]
+    out_bad: list[bool] = [False]
+    for motif in clean_motifs:
+        cur = 0
+        for ch in motif:
+            nxt = goto[cur].get(ch)
+            if nxt is None:
+                nxt = len(goto)
+                goto[cur][ch] = nxt
+                goto.append({})
+                out_bad.append(False)
+            cur = nxt
+        out_bad[cur] = True
+
+    fail = [0] * len(goto)
+    queue: list[int] = []
+    for ch, nxt in goto[0].items():
+        fail[nxt] = 0
+        queue.append(nxt)
+
+    while queue:
+        r = queue.pop(0)
+        for ch, u in goto[r].items():
+            queue.append(u)
+            f = fail[r]
+            while f and ch not in goto[f]:
+                f = fail[f]
+            fail[u] = goto[f].get(ch, 0)
+            if out_bad[fail[u]]:
+                out_bad[u] = True
+
+    trans: dict[tuple[int, str], int] = {}
+    for s in range(len(goto)):
+        if out_bad[s]:
+            continue
+        for ch in alpha:
+            cur = s
+            while cur and ch not in goto[cur]:
+                cur = fail[cur]
+            nxt = goto[cur].get(ch, 0)
+            trans[(s, ch)] = -1 if out_bad[nxt] else nxt
+
+    st: Any = 0
+    for idx, ch in enumerate(seq):
+        st = table(lambda s, c, t=trans: t.get((s, c), -1), st, ch, name=f"ac_step_{idx}")
+        require(st != -1)

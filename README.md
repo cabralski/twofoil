@@ -1,6 +1,6 @@
 # twofoil
 
-> *Named after the dual-vector foil from Liu Cixin's **Death's End**, which irreversibly flattens 3D space into a 2D plane — a nod to tensor flattening across cuts, the planar geometry of Arithmetic Tensor Geometry, and dual-number arithmetic.*
+> In Liu Cixin’s *Death’s End*, the dual-vector foil is a weapon of mass destruction that flattens space from three dimensions to two. `twofoil` settles for flattening tensors.
 
 **`twofoil`** is a zero-dependency Python library that compiles ordinary imperative Python programs into **exact frontier-DP tensor networks** over pluggable semirings, inspired by Dan Piponi's [`dice-nine`](https://github.com/dpiponi/dice-nine) and OpenAI's [*Arithmetic Tensor Geometry*](https://github.com/openai/math).
 
@@ -171,3 +171,9 @@ print(tw.matroid_capacity([[1.0], [1.0]], [[0.0], [1.0]], trials=4000, seed=0))
 ## License
 
 MIT
+
+---
+
+## More Hard-Case Examples
+
+See [`examples/README.md`](examples/README.md) for 7 standalone hard-case scripts solving $10^{11}$ to $10^{276}$-path problems exactly in pure Python (Extended Binary Golay $[24,12,8]$ weight enumerator, $10\times 6$ Nonogram, 48-bp constrained DNA design, $4\times 6$ grid network reliability, Narayana/Motzkin generating functions, and exact `uint8` DP/side-channel auditing).

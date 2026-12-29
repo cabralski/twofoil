@@ -100,7 +100,8 @@ def ntt_convolve_many(
     """Simultaneously convolve many nonnegative-index sequences via one shared NTT size.
 
     In ATG terms, this applies a local Fourier change of basis to turn a multi-way
-    additive constraint into a pure diagonal index (pointwise multiplication).
+    additive constraint into a pure diagonal index (pointwise multiplication), and
+    evaluates repeated tensor powers via modular exponentiation in the NTT basis.
     """
     if not arrays:
         return [1]
@@ -110,11 +111,20 @@ def ntt_convolve_many(
     size = 1
     while size < out_len:
         size <<= 1
-    acc = [1] * size
+    # Deduplicate identical distributions so tensor powers T^{\otimes k} take 1 NTT + pow(..., k, mod)
+    counts: dict[tuple[int, ...], int] = {}
     for arr in arrays:
-        padded = [x % mod for x in arr] + [0] * (size - len(arr))
+        key = tuple(x % mod for x in arr)
+        counts[key] = counts.get(key, 0) + 1
+
+    acc = [1] * size
+    for key, mult in counts.items():
+        padded = list(key) + [0] * (size - len(key))
         spec = ntt(padded, mod=mod, root=root, inverse=False)
-        acc = [(x * y) % mod for x, y in zip(acc, spec)]
+        if mult == 1:
+            acc = [(x * y) % mod for x, y in zip(acc, spec)]
+        else:
+            acc = [(x * pow(y, mult, mod)) % mod for x, y in zip(acc, spec)]
     res = ntt(acc, mod=mod, root=root, inverse=True)
     return res[:out_len]
 
@@ -167,14 +177,25 @@ def xor_convolve_many(arrays: Sequence[Sequence[int]], mod: int | None = None) -
     size = 1
     while size < max_len:
         size <<= 1
-    acc = [1] * size
+    counts: dict[tuple[int, ...], int] = {}
     for arr in arrays:
-        padded = list(arr) + [0] * (size - len(arr))
+        key = tuple(arr) if mod is None else tuple(x % mod for x in arr)
+        counts[key] = counts.get(key, 0) + 1
+
+    acc = [1] * size
+    for key, mult in counts.items():
+        padded = list(key) + [0] * (size - len(key))
         spec = wht(padded, mod=mod, inverse=False)
         if mod is None:
-            acc = [x * y for x, y in zip(acc, spec)]
+            if mult == 1:
+                acc = [x * y for x, y in zip(acc, spec)]
+            else:
+                acc = [x * (y**mult) for x, y in zip(acc, spec)]
         else:
-            acc = [(x * y) % mod for x, y in zip(acc, spec)]
+            if mult == 1:
+                acc = [(x * y) % mod for x, y in zip(acc, spec)]
+            else:
+                acc = [(x * pow(y, mult, mod)) % mod for x, y in zip(acc, spec)]
     return wht(acc, mod=mod, inverse=True)
 
 
