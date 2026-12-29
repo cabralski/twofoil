@@ -1,7 +1,7 @@
-"""twofoil: Exact tensor-network & frontier-DP compiler for Python, inspired by Arithmetic Tensor Geometry.
+"""twofoil: Exact counting, sampling, and inference for Python programs.
 
-The dual-vector foil from Death's End irreversibly flattens 3D space into a 2D plane—
-echoing tensor flattening across cuts and the planar geometry of Arithmetic Tensor Geometry.
+In Liu Cixin's Death's End, the dual-vector foil flattens 3D space into 2D—
+echoing tensor flattening across cuts.
 """
 
 from twofoil import bits, graph, grid, regex
