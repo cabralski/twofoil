@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import math
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Callable, Iterable, Sequence
@@ -19,6 +20,16 @@ class Node:
     args: tuple[int, ...] = ()
     data: Any = None
     name: str | None = None
+    domain_bits: float | None = None
+
+
+_PURE_CSE_OPS = frozenset({
+    "ADD", "SUB", "MUL", "FLOORDIV", "MOD",
+    "XOR", "BAND", "BOR", "LSHIFT", "RSHIFT",
+    "NEG", "LNOT", "LAND", "LOR",
+    "EQ", "NE", "LT", "LE", "GT", "GE",
+    "WHERE", "TUPLE",
+})
 
 
 class ProgramBuilder:
@@ -31,11 +42,29 @@ class ProgramBuilder:
         self.observations: list[int] = []
         self.outputs: list[int] = []
         self._const_cache: dict[tuple[type, Any], int] = {}
+        self._op_cache: dict[tuple[str, tuple[int, ...]], int] = {}
         self._cond_stack: list[int] = []
 
-    def add_node(self, op: str, args: Sequence[int] = (), data: Any = None, name: str | None = None) -> "Expr":
+    def add_node(
+        self,
+        op: str,
+        args: Sequence[int] = (),
+        data: Any = None,
+        name: str | None = None,
+        domain_bits: float | None = None,
+    ) -> "Expr":
+        args_t = tuple(args)
+        if op in _PURE_CSE_OPS and data is None and name is None and domain_bits is None:
+            key = (op, args_t)
+            cached = self._op_cache.get(key)
+            if cached is not None:
+                return Expr(self, cached)
+            nid = len(self.nodes)
+            self.nodes.append(Node(nid=nid, op=op, args=args_t))
+            self._op_cache[key] = nid
+            return Expr(self, nid)
         nid = len(self.nodes)
-        self.nodes.append(Node(nid=nid, op=op, args=tuple(args), data=data, name=name))
+        self.nodes.append(Node(nid=nid, op=op, args=args_t, data=data, name=name, domain_bits=domain_bits))
         return Expr(self, nid)
 
     def const(self, value: Any) -> "Expr":
@@ -256,16 +285,24 @@ def choose(
         wts = tuple(weights)
         if len(wts) != len(dom):
             raise ValueError(f"weights length ({len(wts)}) must match domain length ({len(dom)})")
+        for w in wts:
+            if isinstance(w, Poly):
+                continue
+            if not isinstance(w, (int, float, Fraction)):
+                raise TypeError("choose() weights must be numeric or polynomial")
+            if (isinstance(w, float) and not math.isfinite(w)) or w < 0:
+                raise ValueError("choose() weights must be finite and nonnegative")
+        if not any(wts):
+            raise ValueError("choose() needs at least one positive weight")
     return b.add_node("CHOOSE", (), data=(dom, wts), name=name)
 
 
 def flip(p: float | Fraction = Fraction(1, 2), *, name: str | None = None) -> Expr:
     """Convenience Bernoulli(p) choice returning 0 or 1."""
-    if isinstance(p, Fraction):
-        q: Any = Fraction(1) - p
-    else:
-        q = 1.0 - p
-    return choose((0, 1), weights=(q, p), name=name)
+    if not 0 <= p <= 1:
+        raise ValueError("flip() probability must be in [0, 1]")
+    p = Fraction(str(p)) if isinstance(p, float) else Fraction(p)
+    return choose((0, 1), weights=(1 - p, p), name=name)
 
 
 def decide(
@@ -322,11 +359,37 @@ def when(cond: Any) -> _WhenContext:
     return _WhenContext(cond)
 
 
-def table(lookup_fn: Callable[..., Any], *args: Any, name: str | None = None) -> Expr:
-    """Apply an arbitrary pure Python function `lookup_fn` to traced `Expr` arguments."""
+def table(
+    lookup_fn: Callable[..., Any],
+    *args: Any,
+    name: str | None = None,
+    domain_bits: float | None = None,
+    domain_size: int | None = None,
+) -> Expr:
+    """Apply an arbitrary pure Python function `lookup_fn` to traced `Expr` arguments.
+
+    Optional `domain_bits` or `domain_size` bounds the output state space so the
+    planner and `explain()` can estimate cut width accurately for automata and tables.
+    """
+    if domain_bits is not None and domain_size is not None:
+        raise ValueError("Pass at most one of domain_bits or domain_size")
+    bits_val: float | None = None
+    if domain_bits is not None:
+        if (
+            isinstance(domain_bits, bool)
+            or not isinstance(domain_bits, (int, float))
+            or not math.isfinite(domain_bits)
+            or domain_bits < 0
+        ):
+            raise ValueError("domain_bits must be a nonnegative finite number or None")
+        bits_val = float(domain_bits)
+    elif domain_size is not None:
+        if type(domain_size) is not int or domain_size < 1:
+            raise ValueError("domain_size must be a positive integer or None")
+        bits_val = math.log2(domain_size)
     b = _require_builder()
     expr_args = tuple(_ensure_expr(b, a).nid for a in args)
-    return b.add_node("CALL", expr_args, data=lookup_fn, name=name)
+    return b.add_node("CALL", expr_args, data=lookup_fn, name=name, domain_bits=bits_val)
 
 
 def pack(*args: Any) -> Expr:

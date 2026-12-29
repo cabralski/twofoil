@@ -208,11 +208,18 @@ def require_matches(seq: Sequence[Expr], pattern: str, alphabet: Sequence[str]) 
     trans = dfa.transitions
     accept = dfa.accept
 
+    num_states = len(set(trans.values()) | {dfa.start}) + 1
     st: Any = dfa.start
     for idx, ch in enumerate(seq):
-        st = table(lambda s, c, t=trans: t.get((s, c), -1), st, ch, name=f"dfa_step_{idx}")
+        st = table(
+            lambda s, c, t=trans: t.get((s, c), -1),
+            st,
+            ch,
+            name=f"dfa_step_{idx}",
+            domain_size=num_states,
+        )
         require(st != -1)
-    require(table(lambda s, acc=accept: s in acc, st))
+    require(table(lambda s, acc=accept: s in acc, st, domain_size=2))
 
 
 def require_forbid(seq: Sequence[Expr], motif: str) -> None:
@@ -241,7 +248,7 @@ def require_forbid(seq: Sequence[Expr], motif: str) -> None:
 
     st: Any = 0
     for idx, ch in enumerate(seq):
-        st = table(kmp_step, st, ch, name=f"kmp_step_{idx}")
+        st = table(kmp_step, st, ch, name=f"kmp_step_{idx}", domain_size=m + 1)
         require(st != m)
 
 
@@ -299,7 +306,14 @@ def require_forbid_any(seq: Sequence[Expr], motifs: Sequence[str], alphabet: Seq
             nxt = goto[cur].get(ch, 0)
             trans[(s, ch)] = -1 if out_bad[nxt] else nxt
 
+    num_states = sum(not bad for bad in out_bad) + 1
     st: Any = 0
     for idx, ch in enumerate(seq):
-        st = table(lambda s, c, t=trans: t.get((s, c), -1), st, ch, name=f"ac_step_{idx}")
+        st = table(
+            lambda s, c, t=trans: t.get((s, c), -1),
+            st,
+            ch,
+            name=f"ac_step_{idx}",
+            domain_size=num_states,
+        )
         require(st != -1)

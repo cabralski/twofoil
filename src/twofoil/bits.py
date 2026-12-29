@@ -49,7 +49,7 @@ def from_int(val: Expr, width: int, *, msb_first: bool = True) -> list[Expr]:
 def sbox(x: Expr, lut: Sequence[int], *, name: str = "sbox") -> Expr:
     """Apply a lookup-table S-box to an integer expression."""
     lut_t = tuple(lut)
-    return table(lambda v: lut_t[v], x, name=name)
+    return table(lambda v: lut_t[v], x, name=name, domain_size=max(1, len(set(lut_t))))
 
 
 def require_parity_checks(

@@ -20,6 +20,19 @@ def edge_choices(
     return out
 
 
+def _bell_number(n: int) -> int:
+    """Exact number of set partitions of `n` elements."""
+    if n <= 1:
+        return 1
+    row = [1]
+    for _ in range(1, n):
+        nxt = [row[-1]]
+        for val in row:
+            nxt.append(nxt[-1] + val)
+        row = nxt
+    return row[-1]
+
+
 def _canonical_partition(
     parent: dict[Hashable, Hashable],
     active_nodes: Sequence[Hashable],
@@ -113,9 +126,15 @@ def require_connected(
                 return _canonical_partition(parent, nv)
             return _step
 
-        st = table(make_step(prev_verts, next_verts, u, v), st, e_expr, name=f"conn_step_{idx}")
+        st = table(
+            make_step(prev_verts, next_verts, u, v),
+            st,
+            e_expr,
+            name=f"conn_step_{idx}",
+            domain_size=_bell_number(len(next_verts)),
+        )
         cur_verts = next_verts
 
     src_i = cur_verts.index(src)
     dst_i = cur_verts.index(dst)
-    require(table(lambda part, si=src_i, di=dst_i: part[si] == part[di], st))
+    require(table(lambda part, si=src_i, di=dst_i: part[si] == part[di], st, domain_size=2))

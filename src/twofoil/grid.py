@@ -105,11 +105,12 @@ def require_runs(line: Sequence[Expr], clues: Sequence[int]) -> None:
             return ci == len(clues_t)
         return ci == len(clues_t) - 1 and run == clues_t[ci]
 
+    state_bound = sum(c + 1 for c in clues_t) + 2
     st: Any = (0, 0)
     for idx, cell in enumerate(line):
         rem_cells = n - 1 - idx
-        st = table(step_fn, st, cell, name=f"runs_step_{idx}")
-        require(table(lambda s: s is not None, st))
+        st = table(step_fn, st, cell, name=f"runs_step_{idx}", domain_size=state_bound)
+        require(table(lambda s: s is not None, st, domain_size=2))
         # Early feasibility check: remaining required ones + gaps must fit
         if clues_t:
             def feasible_fn(s: tuple[int, int] | None, rem: int = rem_cells) -> bool:
@@ -122,5 +123,5 @@ def require_runs(line: Sequence[Expr], clues: Sequence[int]) -> None:
                 for k in range(ci + 1, len(clues_t)):
                     need += 1 + clues_t[k]
                 return need <= rem
-            require(table(feasible_fn, st))
-    require(table(accept_fn, st))
+            require(table(feasible_fn, st, domain_size=2))
+    require(table(accept_fn, st, domain_size=2))

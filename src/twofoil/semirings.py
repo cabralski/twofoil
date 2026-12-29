@@ -93,6 +93,16 @@ class FloatSemiring:
         return float(value)
 
 
+class ProbabilitySemiring(FractionSemiring):
+    """Rational path masses used by probability and sampling queries."""
+
+    def coerce(self, value: Any) -> Fraction:
+        mass = super().coerce(value)
+        if mass < 0:
+            raise ValueError("Probability weights must be nonnegative")
+        return mass
+
+
 @dataclass(frozen=True)
 class ModPSemiring:
     """Finite-field / modular semiring (Z/pZ, +, *).
@@ -121,6 +131,8 @@ class ModPSemiring:
         return (a % self.mod) == 0
 
     def coerce(self, value: Any) -> int:
+        if isinstance(value, float):
+            value = Fraction(str(value))
         if isinstance(value, Fraction):
             return (value.numerator * pow(value.denominator, -1, self.mod)) % self.mod
         return int(value) % self.mod

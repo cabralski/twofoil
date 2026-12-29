@@ -103,10 +103,13 @@ def test_compiler_abelian_elimination_and_bypass_wires():
     assert len(p.eliminated_abelian_vars) == 3
     assert tw.count(parity_chain) == 2**5
 
-    # Bypass wire detection (ATG Section 17): `secret` untouched while 5 inner coins flip
+    # Bypass wire detection (ATG Section 17): `secret` coupled to start and end,
+    # untouched while 5 inner coins flip
     def with_bypass():
         secret = tw.choose(range(4), name="secret")
-        acc = 0
+        head = tw.choose((0, 1), name="head")
+        tw.require(secret + head >= 0)
+        acc = head
         for _ in range(5):
             acc = acc + tw.choose((0, 1))
         return (secret, acc)

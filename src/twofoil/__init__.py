@@ -7,7 +7,7 @@ echoing tensor flattening across cuts and the planar geometry of Arithmetic Tens
 from twofoil import bits, graph, grid, regex
 from twofoil.abelian import SuccessiveDigitSpec, abelian_cut_rank, successive_digits
 from twofoil.compiler import BypassWire, CompiledPlan
-from twofoil.engine import BestResult
+from twofoil.engine import DEFAULT_MAX_FRONTIER_STATES, BestResult, FrontierTooWideError
 from twofoil.geometry import (
     SweepLayout,
     gaussian_cut_integral,
@@ -45,15 +45,28 @@ from twofoil.ntt import (
 from twofoil.queries import (
     LeakageReport,
     MomentsResult,
+    Optimum,
     best,
+    cdf,
     count,
     dist,
+    entropy,
+    expect,
+    explain,
     gf,
+    joint,
     leakage,
+    marginals,
+    maximize,
+    minimize,
     moments,
     plan,
     prob,
+    quantile,
     sample,
+    solutions,
+    solve,
+    variance,
 )
 from twofoil.semirings import (
     Dual,
@@ -90,6 +103,19 @@ __all__ = [
     "count",
     "prob",
     "dist",
+    "joint",
+    "marginals",
+    "expect",
+    "explain",
+    "variance",
+    "cdf",
+    "quantile",
+    "entropy",
+    "solve",
+    "solutions",
+    "minimize",
+    "maximize",
+    "Optimum",
     "sample",
     "gf",
     "moments",
@@ -97,6 +123,8 @@ __all__ = [
     "leakage",
     "plan",
     "BestResult",
+    "FrontierTooWideError",
+    "DEFAULT_MAX_FRONTIER_STATES",
     "MomentsResult",
     "LeakageReport",
     "CompiledPlan",

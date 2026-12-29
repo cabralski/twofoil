@@ -18,3 +18,18 @@ python examples/01_astronomical_dice_and_expectimax.py
 | [05_dna_construct_design.py](05_dna_construct_design.py) | 48-bp DNA construct: start/stop regex + 7 forbidden motifs + exact 50% GC | $4^{48} \approx 7.9 \times 10^{28}$ | Single Aho-Corasick multi-motif DFA + CRT + exact uniform sampling |
 | [06_grid_network_reliability.py](06_grid_network_reliability.py) | $4\times 6$ grid network exact $s$-$t$ reliability & link-upgrade sensitivity + spanning-tree capacity | $2^{38} \approx 2.75 \times 10^{11}$ | Streaming frontier component partitions + ATG Appendix B logistic-matroid bound |
 | [07_dp_and_side_channel_audit.py](07_dp_and_side_channel_audit.py) | Exact `uint8` wrap-around DP audit, biased Boolean masking side-channel leakage & Theorem 2.1 budgets | Exact joint distributions | Exact `leakage()` QIF + ATG Theorem 2.1 two-error rank bound |
+| [08_nested_paths.py](08_nested_paths.py) | Branching routes, guarded walks and adaptive purchases | $4^{127}$, $15^{80}$, $27^{16}$ | Tree contraction, reusable transitions and exact expectimax |
+
+## Nested paths benchmark
+
+Run `python examples/08_nested_paths.py` for timing and repeat with `--memory` for peak Python allocations. Add `--large` for longer runs. Each query starts from a model function and checks its result against an independent recurrence. The decision check includes the example trajectory.
+
+Local measurements on a Core i7-13700H with CPython 3.12.15 used the same models before and after optimization. Times are medians of five end-to-end runs. Peaks come from a separate `tracemalloc` run and exclude the reference calculation.
+
+| Model | Previous time | Optimized time | Previous peak | Optimized peak |
+| :--- | ---: | ---: | ---: | ---: |
+| 127 routing junctions | 165.63 ms | 4.66 ms | 1.789 MiB | 0.294 MiB |
+| 80 steps with conditional boosts | 1,691.18 ms | 17.41 ms | 4.106 MiB | 1.721 MiB |
+| 16 rounds of adaptive purchases | 50.09 ms | 4.18 ms | 8.750 MiB | 0.570 MiB |
+
+The routing tree has one valid configuration per nonempty subset of its 128 exits. The walk repeatedly visits the same 33 heights. The expedition observes each price before buying and sees the payoff afterward. All three have small amounts of information to carry between branches. Models that retain entire histories can still grow exponentially.

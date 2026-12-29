@@ -11,9 +11,11 @@ Implements:
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from math import gcd
-from typing import Iterable, Sequence
+from math import gcd, prod
+
+from twofoil.ntt import crt_reconstruct
 
 
 @dataclass(frozen=True)
@@ -104,22 +106,23 @@ def _subgroup_size_general(parity_matrix: Sequence[Sequence[int]], modulus: int)
     if _is_prime(modulus):
         rk = _rank_mod_prime(parity_matrix, modulus)
         return modulus ** (n - rk)
-    # Factor modulus into prime powers and multiply (CRT).
-    total = 1
-    rem = modulus
+    return prod(_subgroup_size_prime_power(parity_matrix, p, pk)
+                for p, pk in _prime_powers(modulus))
+
+
+def _prime_powers(modulus: int) -> Iterable[tuple[int, int]]:
+    """Yield the prime and full prime-power factor for each CRT component."""
     d = 2
-    while d * d <= rem:
-        if rem % d == 0:
+    while d * d <= modulus:
+        if modulus % d == 0:
             pk = 1
-            while rem % d == 0:
-                rem //= d
+            while modulus % d == 0:
+                modulus //= d
                 pk *= d
-            total *= _subgroup_size_prime_power(parity_matrix, d, pk)
+            yield d, pk
         d += 1 if d == 2 else 2
-    if rem > 1:
-        rk = _rank_mod_prime(parity_matrix, rem)
-        total *= rem ** (n - rk)
-    return total
+    if modulus > 1:
+        yield modulus, modulus
 
 
 def _subgroup_size_prime_power(parity_matrix: Sequence[Sequence[int]], p: int, pk: int) -> int:
@@ -235,98 +238,98 @@ def abelian_cut_rank(
     return (pi_s * pi_comp) // code_size
 
 
+def _local_digits(
+    matrix: Sequence[Sequence[int]], rhs: Sequence[int], order: tuple[int, ...], q: int,
+) -> tuple[list[int], dict[int, list[int]]] | None:
+    """Project out one coordinate at a time over a prime power q."""
+    rows = [[x % q for x in row] + [b % q] for row, b in zip(matrix, rhs)]
+    sizes = [q] * len(order)
+    rules: dict[int, list[int]] = {}
+    for col in reversed(order):
+        # Over a prime power, the smallest gcd divides every other entry.
+        pivot = min((i for i, row in enumerate(rows) if row[col]),
+                    key=lambda i: gcd(rows[i][col], q), default=None)
+        if pivot is None:
+            continue
+        row = rows.pop(pivot)
+        d = sizes[col] = gcd(row[col], q)
+        inv = pow(row[col] // d, -1, q)
+        row = [x * inv % q for x in row]
+        for other in rows:
+            if other[col]:
+                factor = other[col] // d
+                other[:] = [(x - factor * y) % q for x, y in zip(other, row)]
+        if d == 1:
+            # Back-substitute so rules mention only earlier non-forced digits.
+            for other in rules.values():
+                if other[col]:
+                    factor = other[col]
+                    other[:] = [(x - factor * y) % q for x, y in zip(other, row)]
+            rules[col] = row
+        else:
+            # d*x = b has d lifts precisely when d divides b. Multiplying by
+            # q/d keeps that condition on the prefix, including the RHS.
+            rows.append([x * (q // d) % q for x in row])
+    if any(row[-1] for row in rows):
+        return None
+    return sizes, rules
+
+
 def successive_digits(
     parity_matrix: Sequence[Sequence[int]],
     rhs: Sequence[int] | None = None,
     order: Sequence[int] | None = None,
     modulus: int = 2,
 ) -> SuccessiveDigitSpec:
-    """Compute Lemma A.4 successive digits & deterministic forced-variable rules.
+    """Compute successive digit sizes and affine rules for H x = rhs modulo m.
 
-    Reorders variables according to `order` (default `0..n-1`) and runs Gaussian
-    elimination (reversed pivot priority so later variables are solved in terms
-    of earlier ones). For a prime modulus `p`, each variable is either:
-    - free (digit size `p`), or
-    - forced (digit size `1`), uniquely determined as an affine combination of
-      earlier variables in `order`.
+    Each size counts the extensions of a feasible prefix in `order`. A size
+    of one gives a forced rule. Composite moduli may also have partial digits
+    with several, but fewer than m, possible values. An inconsistent system
+    has code size zero and no rules.
     """
-    if not parity_matrix:
-        return SuccessiveDigitSpec((), (), (), {}, 1)
+    if type(modulus) is not int or modulus < 2:
+        raise ValueError("modulus must be an integer >= 2")
     m = len(parity_matrix)
-    n = len(parity_matrix[0])
+    n = len(parity_matrix[0]) if m else 0
+    if any(len(row) != n for row in parity_matrix):
+        raise ValueError("parity_matrix rows must have equal length")
     ord_tuple = tuple(range(n)) if order is None else tuple(order)
     if len(ord_tuple) != n or set(ord_tuple) != set(range(n)):
         raise ValueError("order must be a permutation of range(n)")
-    rhs_vec = [0] * m if rhs is None else [r % modulus for r in rhs]
+    rhs_vec = [0] * m if rhs is None else rhs
     if len(rhs_vec) != m:
         raise ValueError("rhs length must match number of rows in parity_matrix")
+    if not m:
+        return SuccessiveDigitSpec((), (), (), {}, 1)
 
-    if not _is_prime(modulus):
-        # Compute exact digit sizes via quotient subgroup sizes along the prefix order.
-        code_size = _subgroup_size_general(parity_matrix, modulus)
-        digit_sizes: list[int] = []
-        prefix: list[int] = []
-        prev_proj = 1
-        for v in ord_tuple:
-            prefix.append(v)
-            rem = [j for j in range(n) if j not in prefix]
-            if rem:
-                h_rem = [[row[j] for j in rem] for row in parity_matrix]
-                ker_size = _subgroup_size_general(h_rem, modulus)
-            else:
-                ker_size = 1
-            cur_proj = code_size // ker_size
-            digit_sizes.append(cur_proj // prev_proj)
-            prev_proj = cur_proj
-        free_vars = tuple(v for v, sz in zip(ord_tuple, digit_sizes) if sz > 1)
-        return SuccessiveDigitSpec(
-            order=ord_tuple,
-            digit_sizes=tuple(digit_sizes),
-            free_vars=free_vars,
-            forced_rules={},
-            code_size=code_size,
-        )
+    sizes = [1] * n
+    moduli = []
+    components = []
+    for _, q in _prime_powers(modulus):
+        local = _local_digits(parity_matrix, rhs_vec, ord_tuple, q)
+        if local is None:
+            return SuccessiveDigitSpec(ord_tuple, (0,) * n, (), {}, 0)
+        local_sizes, rules = local
+        sizes = [a * b for a, b in zip(sizes, local_sizes)]
+        moduli.append(q)
+        components.append(rules)
 
-    # For prime modulus p, build augmented matrix with columns ordered in REVERSE
-    # of `ord_tuple`. Then RREF pivots correspond to the LATEST variable in each
-    # constraint, expressing it solely in terms of strictly EARLIER variables!
-    rev_order = list(reversed(ord_tuple))
-    aug = [
-        [parity_matrix[i][var] % modulus for var in rev_order] + [rhs_vec[i] % modulus]
-        for i in range(m)
-    ]
-    rref, pivots = _rref_mod_prime(aug, modulus)
-
-    # Check consistency: a pivot in the augmented RHS column means 0 = 1 (inconsistent).
-    if n in pivots:
-        return SuccessiveDigitSpec(
-            order=ord_tuple,
-            digit_sizes=(0,) * n,
-            free_vars=(),
-            forced_rules={},
-            code_size=0,
-        )
-
-    forced_rules: dict[int, tuple[int, dict[int, int], int]] = {}
-    forced_set: set[int] = set()
-    for row, pcol in zip(rref, pivots):
-        target_var = rev_order[pcol]
-        forced_set.add(target_var)
-        coeffs: dict[int, int] = {}
-        for col in range(pcol + 1, n):
-            c = row[col] % modulus
-            if c != 0:
-                coeffs[rev_order[col]] = c
-        const_rhs = row[n] % modulus
-        forced_rules[target_var] = (modulus, coeffs, const_rhs)
-
-    digit_sizes_list = [1 if v in forced_set else modulus for v in ord_tuple]
-    free_vars = tuple(v for v in ord_tuple if v not in forced_set)
-    code_size = modulus ** len(free_vars)
+    # A coordinate is forced iff it is forced in every CRT component.
+    forced = {}
+    for v in ord_tuple:
+        if sizes[v] != 1:
+            continue
+        row = components[0][v]
+        if len(components) > 1:
+            row = [crt_reconstruct(entries, moduli)
+                   for entries in zip(*(rules[v] for rules in components))]
+        coeffs = {i: x for i, x in enumerate(row[:-1]) if i != v and x}
+        forced[v] = (modulus, coeffs, row[-1])
     return SuccessiveDigitSpec(
         order=ord_tuple,
-        digit_sizes=tuple(digit_sizes_list),
-        free_vars=free_vars,
-        forced_rules=forced_rules,
-        code_size=code_size,
+        digit_sizes=tuple(sizes[v] for v in ord_tuple),
+        free_vars=tuple(v for v in ord_tuple if sizes[v] > 1),
+        forced_rules=forced,
+        code_size=prod(sizes),
     )
