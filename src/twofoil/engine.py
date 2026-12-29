@@ -6,8 +6,9 @@ import bisect
 import math
 import operator
 import random
+import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Literal
@@ -21,7 +22,13 @@ from twofoil.compiler import (
     compile_program,
     dependency_order,
 )
-from twofoil.ir import Node, TracedProgram
+from twofoil.distribution import (
+    Distribution,
+    FrozenDict,
+    freeze_key,
+    reconstruct_hashable_output,
+)
+from twofoil.ir import Node, ScanSpec, TracedProgram
 from twofoil.ntt import (
     crt_reconstruct,
     ntt_convolve_many,
@@ -37,6 +44,7 @@ from twofoil.semirings import (
     ProbabilitySemiring,
     Semiring,
 )
+from twofoil.transfer import eval_scan_transfer
 
 DEFAULT_MAX_FRONTIER_STATES = 2_000_000
 
@@ -342,6 +350,8 @@ def _eval_op(node: Node, vals: Sequence[Any]) -> Any:
         return node.data(*vals)
     if op == "TUPLE":
         return tuple(vals)
+    if op == "GETITEM":
+        return vals[0][node.data]
     if op == "PRIOR":
         return node.data[vals[0]]
     if op == "AFFINE_XOR":
@@ -422,6 +432,8 @@ class _ScaledIntMasses:
 
 def _prepare_scaled_int_masses(plan: CompiledPlan) -> _ScaledIntMasses | None:
     """Scale rational choice/PRIOR/const weights to exact ints, or return None if Fraction is needed."""
+    if plan.has_scans:
+        return None
     prob_sr = ProbabilitySemiring()
     const_vals = {n.nid: n.data for n in plan.nodes if n.op == "CONST"}
 
@@ -657,6 +669,15 @@ def _compile_op_eval(
             getter = operator.itemgetter(*(in_index[a] for a in args))
             return getter
 
+    if op == "GETITEM":
+        idx_item = node.data
+        a0 = args[0]
+        if a0 in const_vals:
+            v = const_vals[a0][idx_item]
+            return lambda s, v=v: v
+        i0 = in_index[a0]
+        return lambda s, i0=i0, idx_item=idx_item: s[i0][idx_item]
+
     if op == "AFFINE_XOR":
         base = node.data
         live_idxs: list[int] = []
@@ -883,7 +904,7 @@ def eval_concrete(
     """Evaluate a node DAG on a concrete assignment of all CHOOSE/DECIDE nodes."""
     env: dict[int, Any] = {}
     for node in nodes:
-        if node.op in ("CHOOSE", "DECIDE", "NTT_FOLD"):
+        if node.op in ("CHOOSE", "DECIDE", "NTT_FOLD", "SCAN"):
             if node.nid in choice_values:
                 env[node.nid] = choice_values[node.nid]
         elif node.op == "CONST":
@@ -1075,7 +1096,7 @@ def _normalize_active_frontier(
 
 
 def _step_live_labels(plan: CompiledPlan, step: Step) -> tuple[str, ...]:
-    writes = step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "OP")
+    writes = step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "SCAN", "OP")
     nids = step.live_in + ((step.nid,) if writes and step.nid not in step.in_index else ())
     return tuple(
         plan.nodes[i].name or f"{plan.nodes[i].op.lower()}#{i}"
@@ -1168,6 +1189,7 @@ def _exec_single_step(
     stats: _StatsTracker | None = None,
     fold_cache: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] | None = None,
     scaled_int: _ScaledIntMasses | None = None,
+    normalize_scan_priors: bool = False,
 ) -> dict[tuple[Any, ...], Any]:
     kind = step.kind
     if kind == "CONST":
@@ -1602,6 +1624,118 @@ def _exec_single_step(
             stats.record_step(expanded, merged, len(nxt))
         return nxt
 
+    if kind == "SCAN":
+        spec: ScanSpec = node.data
+        init_nid = node.args[0]
+        init_is_const = init_nid in const_vals
+        if init_is_const:
+            init_vals: list[Any] = [const_vals[init_nid]]
+            init_slot = -1
+        else:
+            init_slot = in_index[init_nid]
+            init_vals = list(dict.fromkeys(state[init_slot] for state in frontier))
+
+        def _compile_body(body_prog: TracedProgram, in_nids: tuple[int, ...]) -> CompiledPlan:
+            return compile_program(
+                body_prog,
+                keep_output=True,
+                use_abelian_pass=False,
+                use_geometric_planner=False,
+                input_nids=in_nids,
+            )
+
+        def _run_body(
+            body_plan: CompiledPlan,
+            flat_vals: tuple[Any, ...],
+            sr: Semiring[Any],
+        ) -> dict[tuple[Any, ...], Any]:
+            return run_forward(
+                body_plan,
+                sr,
+                use_bypass_wires=False,
+                max_frontier_states=max_frontier_states,
+                query=query,
+                initial_frontier={flat_vals: sr.one},
+                normalize_scan_priors=normalize_scan_priors,
+            )  # type: ignore[return-value]
+
+        def _format_err(n_states: int) -> FrontierTooWideError:
+            assert max_frontier_states is not None
+            return _format_frontier_error(
+                plan,
+                query=query,
+                actual_frontier_states=n_states,
+                max_frontier_states=max_frontier_states,
+                step_index=step_idx,
+                step_live_vars=_step_live_labels(plan, step),
+            )
+
+        tr = eval_scan_transfer(
+            spec,
+            init_vals,
+            semiring,
+            max_frontier_states=max_frontier_states,
+            query=query,
+            normalize_step_prior=normalize_scan_priors,
+            _compile_body=_compile_body,
+            _run_body=_run_body,
+            _eval_op=_eval_op,
+            _format_limit_err=_format_err,
+        )
+        transitions_map = tr.transitions
+        keep_mode, keep_fn = _compile_keep_append(n_in, keep)
+        nxt = {}
+        expanded = 0
+        merged = 0
+        for state, sw in frontier.items():
+            if is_zero(sw):
+                continue
+            s_in = const_vals[init_nid] if init_is_const else state[init_slot]
+            for s_out, ew in transitions_map.get(s_in, ()):
+                nw = sw * ew if is_int else ((sw * ew) % mod if is_mod else mul(sw, ew))
+                if is_zero(nw):
+                    continue
+                if keep_mode == "append":
+                    key = state + (s_out,)
+                elif keep_mode == "identity":
+                    key = state
+                elif keep_mode == "empty":
+                    key = ()
+                elif keep_mode == "only_val":
+                    key = (s_out,)
+                else:
+                    key = keep_fn(state, s_out)  # type: ignore[misc]
+                prev = nxt.get(key)
+                if prev is None:
+                    nxt[key] = nw
+                elif is_int:
+                    nxt[key] = prev + nw
+                    if stats is not None:
+                        merged += 1
+                elif is_mod:
+                    nxt[key] = (prev + nw) % mod
+                    if stats is not None:
+                        merged += 1
+                else:
+                    nxt[key] = add(prev, nw)
+                    if stats is not None:
+                        merged += 1
+                if stats is not None:
+                    expanded += 1
+                if max_frontier_states is not None and len(nxt) > max_frontier_states:
+                    raise _format_frontier_error(
+                        plan,
+                        query=query,
+                        actual_frontier_states=len(nxt),
+                        max_frontier_states=max_frontier_states,
+                        step_index=step_idx,
+                        step_live_vars=_step_live_labels(plan, step),
+                    )
+        if stats is not None:
+            stats.observe_frontier(tr.num_states)
+            stats.record_step(expanded, merged, len(nxt))
+        return nxt
+
     raise ValueError(f"Unsupported step kind: {kind}")
 
 
@@ -1616,6 +1750,7 @@ def _exec_ops(
     stats: _StatsTracker | None = None,
     fold_cache: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] | None = None,
     scaled_int: _ScaledIntMasses | None = None,
+    normalize_scan_priors: bool = False,
 ) -> dict[tuple[Any, ...], Any]:
     for item in ops:
         if not frontier:
@@ -1624,12 +1759,33 @@ def _exec_ops(
             frontier = _exec_fused_chain(item, frontier, semiring, stats)
         elif isinstance(item, _BypassPhase):
             frontier = _exec_bypass_phase(
-                item, frontier, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int
+                item,
+                frontier,
+                semiring,
+                const_vals,
+                plan,
+                query,
+                max_frontier_states,
+                stats,
+                fold_cache,
+                scaled_int,
+                normalize_scan_priors,
             )
         else:
             step_idx, step = item
             frontier = _exec_single_step(
-                step_idx, step, frontier, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int
+                step_idx,
+                step,
+                frontier,
+                semiring,
+                const_vals,
+                plan,
+                query,
+                max_frontier_states,
+                stats,
+                fold_cache,
+                scaled_int,
+                normalize_scan_priors,
             )
     return frontier
 
@@ -1645,6 +1801,7 @@ def _exec_bypass_phase(
     stats: _StatsTracker | None = None,
     fold_cache: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] | None = None,
     scaled_int: _ScaledIntMasses | None = None,
+    normalize_scan_priors: bool = False,
 ) -> dict[tuple[Any, ...], Any]:
     """Execute a bypass phase as `I_B (x) M_P`, memoizing identical active boundaries."""
     add = semiring.add
@@ -1661,7 +1818,7 @@ def _exec_bypass_phase(
             if is_zero(sw):
                 return {}
             inner_out = _exec_ops(
-                phase.inner_ops, {(): sw}, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int
+                phase.inner_ops, {(): sw}, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int, normalize_scan_priors
             )
             if not inner_out:
                 return {}
@@ -1674,7 +1831,7 @@ def _exec_bypass_phase(
                 stats.observe_frontier(len(out))
             return out
         inner_out = _exec_ops(
-            phase.inner_ops, {(): semiring.one}, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int
+            phase.inner_ops, {(): semiring.one}, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int, normalize_scan_priors
         )
         if not inner_out:
             return {}
@@ -1719,7 +1876,7 @@ def _exec_bypass_phase(
         b_key = tuple(state[i] for i in phase.bypass_in_indices)
         a_in = tuple(state[i] for i in phase.active_in_indices)
         inner_out = _exec_ops(
-            phase.inner_ops, {a_in: sw}, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int
+            phase.inner_ops, {a_in: sw}, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int, normalize_scan_priors
         )
         if not inner_out:
             return {}
@@ -1755,7 +1912,7 @@ def _exec_bypass_phase(
     if len(by_b) == 1:
         (b_key, active), = by_b.items()
         inner_out = _exec_ops(
-            phase.inner_ops, active, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int
+            phase.inner_ops, active, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int, normalize_scan_priors
         )
         if not inner_out:
             return {}
@@ -1788,7 +1945,7 @@ def _exec_bypass_phase(
         # normalized active boundary across all bypass keys.
         for norm_key, b_entries in norm_groups.items():
             inner_out = _exec_ops(
-                phase.inner_ops, dict(norm_key), semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int
+                phase.inner_ops, dict(norm_key), semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int, normalize_scan_priors
             )
             if not inner_out:
                 continue
@@ -1821,7 +1978,7 @@ def _exec_bypass_phase(
         basis_out: dict[tuple[Any, ...], dict[tuple[Any, ...], Any]] = {}
         for a_in in distinct_a:
             basis_out[a_in] = _exec_ops(
-                phase.inner_ops, {a_in: semiring.one}, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int
+                phase.inner_ops, {a_in: semiring.one}, semiring, const_vals, plan, query, max_frontier_states, stats, fold_cache, scaled_int, normalize_scan_priors
             )
         for b_key, active in by_b.items():
             for a_in, w_in in active.items():
@@ -1862,7 +2019,7 @@ def _compile_phase_ops(
 ) -> tuple[tuple[int, Step] | _BypassPhase, ...]:
     branch_prefix = [0]
     for step in plan.steps:
-        branch_prefix.append(branch_prefix[-1] + (step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD")))
+        branch_prefix.append(branch_prefix[-1] + (step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "SCAN")))
     return _build_phase_ops(
         plan.steps,
         plan.bypass_wires,
@@ -1960,6 +2117,8 @@ def run_forward(
     _fold_cache: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] | None = None,
     _scaled_int: _ScaledIntMasses | None = None,
     return_stats: bool = False,
+    initial_frontier: dict[tuple[Any, ...], Any] | None = None,
+    normalize_scan_priors: bool = False,
 ) -> dict[tuple[Any, ...], Any] | tuple[dict[tuple[Any, ...], Any], ExecutionStats]:
     """Run the compiled frontier-DP forward pass over `semiring`.
 
@@ -1985,7 +2144,9 @@ def run_forward(
     if used_bypass and _phase_ops is None:
         phase_ops_pre = _compile_phase_ops(plan, const_vals)
 
-    frontier: dict[tuple[Any, ...], Any] = {(): semiring.one}
+    frontier: dict[tuple[Any, ...], Any] = (
+        dict(initial_frontier) if initial_frontier is not None else {(): semiring.one}
+    )
     if tracker is not None:
         tracker.observe_frontier(len(frontier))
     add = semiring.add
@@ -2006,7 +2167,19 @@ def run_forward(
             const_vals,
             prior_tables=prior_tables,
         )
-    frontier = _exec_ops(ops, frontier, semiring, const_vals, plan, query, limit, tracker, fold_cache, _scaled_int)
+    frontier = _exec_ops(
+        ops,
+        frontier,
+        semiring,
+        const_vals,
+        plan,
+        query,
+        limit,
+        tracker,
+        fold_cache,
+        _scaled_int,
+        normalize_scan_priors,
+    )
 
     if terminal_weight_fn is not None and frontier:
         out_frontier: dict[tuple[Any, ...], Any] = {}
@@ -2100,8 +2273,38 @@ def run_ntt_fastpath_dist(
 
 
 
+def _prog_has_only_int_masses(prog: TracedProgram) -> bool:
+    if prog.weights:
+        return False
+    for nd in prog.nodes:
+        if nd.op == "CHOOSE":
+            _, wts = nd.data
+            if wts is not None and not all(type(w) is int and w >= 0 for w in wts):
+                return False
+        elif nd.op == "SCAN":
+            if not _prog_has_only_int_masses(nd.data.body_prog):
+                return False
+    return True
+
+
+def _plan_has_only_int_masses(plan: CompiledPlan) -> bool:
+    for step in plan.steps:
+        if step.kind == "WEIGHT":
+            return False
+        if step.kind == "CHOOSE":
+            _, wts = step.node.data
+            if wts is not None and not all(type(w) is int and w >= 0 for w in wts):
+                return False
+        elif step.kind == "SCAN":
+            if not _prog_has_only_int_masses(step.node.data.body_prog):
+                return False
+    return True
+
+
 def count_bound(plan: CompiledPlan) -> int | None:
     """Total unconstrained integer mass, or None if CRT cannot be justified."""
+    if plan.has_scans:
+        return None
     bound = 1
     for step in plan.steps:
         if step.kind == "WEIGHT":
@@ -2129,6 +2332,72 @@ def _scaled_mass_bound(plan: CompiledPlan, scaled: _ScaledIntMasses) -> int | No
             bound *= len(dom) if sw is None else max(1, sum(sw))
         elif step.kind == "NTT_FOLD":
             bound *= max(1, step.node.data.total_mass_bound)
+        elif step.kind == "SCAN":
+            spec = step.node.data
+            init_nid = step.node.args[0]
+            init_is_const = init_nid in constants
+            if init_is_const:
+                init_vals_e = [constants[init_nid]]
+                init_slot_e = -1
+            else:
+                init_slot_e = step.in_index[init_nid]
+                init_vals_e = list(dict.fromkeys(s[init_slot_e] for s in reachable))
+
+            def _compile_body_e(body_prog: TracedProgram, in_nids: tuple[int, ...]) -> CompiledPlan:
+                return compile_program(
+                    body_prog,
+                    keep_output=True,
+                    use_abelian_pass=False,
+                    use_geometric_planner=False,
+                    input_nids=in_nids,
+                )
+
+            def _run_body_e(
+                body_plan: CompiledPlan,
+                flat_vals: tuple[Any, ...],
+                sr: Semiring[Any],
+            ) -> dict[tuple[Any, ...], Any]:
+                return run_forward(
+                    body_plan,
+                    sr,
+                    use_bypass_wires=False,
+                    max_frontier_states=limit,
+                    query="best",
+                    initial_frontier={flat_vals: sr.one},
+                    normalize_scan_priors=True,
+                )  # type: ignore[return-value]
+
+            def _format_err_e(n_states: int) -> FrontierTooWideError:
+                assert limit is not None
+                return _format_frontier_error(
+                    plan,
+                    query="best",
+                    actual_frontier_states=n_states,
+                    max_frontier_states=limit,
+                    step_index=sched_idx,
+                    step_live_vars=_step_live_labels(plan, step),
+                )
+
+            tr_e = eval_scan_transfer(
+                spec,
+                init_vals_e,
+                rational,
+                max_frontier_states=limit,
+                query="best",
+                normalize_step_prior=True,
+                _compile_body=_compile_body_e,
+                _run_body=_run_body_e,
+                _eval_op=_eval_op,
+                _format_limit_err=_format_err_e,
+            )
+            tmap_e = tr_e.transitions
+            layer = {}
+            for s in reachable:
+                s_in = constants[init_nid] if init_is_const else s[init_slot_e]
+                layer[s] = [
+                    (s_out, _project(s + (s_out,), step.keep_indices), ew)
+                    for s_out, ew in tmap_e.get(s_in, ())
+                ]
         elif step.kind == "WEIGHT":
             if step.nid in scaled.const_weights:
                 bound *= max(1, scaled.const_weights[step.nid])
@@ -2183,12 +2452,17 @@ def run_crt_count(
     upper_bound = count_bound(plan)
     use_modular_crt = should_use_crt(upper_bound, use_crt)
 
-    if upper_bound is None:
+    if upper_bound is None and plan.has_scans and _plan_has_only_int_masses(plan):
+        ans = run_forward(
+            plan, ExactIntSemiring(), max_frontier_states=limit, query="count", _stats=tracker
+        ).get((), 0)
+        backend = "transfer_matrix_int"
+    elif upper_bound is None:
         mass = run_forward(
             plan, FractionSemiring(), max_frontier_states=limit, query="count", _stats=tracker
         ).get((), Fraction(0))
-        ans: int | Fraction = mass.numerator if mass.denominator == 1 else mass
-        backend = "fraction_dp"
+        ans = mass.numerator if mass.denominator == 1 else mass
+        backend = "transfer_matrix_fraction" if plan.has_scans else "fraction_dp"
     elif not use_modular_crt:
         ans = run_forward(
             plan, ExactIntSemiring(), max_frontier_states=limit, query="count", _stats=tracker
@@ -2420,6 +2694,72 @@ def _edges(
         if step.kind == "REQUIRE":
             if val:
                 yield None, _project(state, keep), Fraction(1)
+        elif step.kind == "SCAN":
+            spec = step.node.data
+            init_nid = step.node.args[0]
+            init_is_const = init_nid in constants
+            if init_is_const:
+                init_vals_e = [constants[init_nid]]
+                init_slot_e = -1
+            else:
+                init_slot_e = step.in_index[init_nid]
+                init_vals_e = list(dict.fromkeys(s[init_slot_e] for s in reachable))
+
+            def _compile_body_e(body_prog: TracedProgram, in_nids: tuple[int, ...]) -> CompiledPlan:
+                return compile_program(
+                    body_prog,
+                    keep_output=True,
+                    use_abelian_pass=False,
+                    use_geometric_planner=False,
+                    input_nids=in_nids,
+                )
+
+            def _run_body_e(
+                body_plan: CompiledPlan,
+                flat_vals: tuple[Any, ...],
+                sr: Semiring[Any],
+            ) -> dict[tuple[Any, ...], Any]:
+                return run_forward(
+                    body_plan,
+                    sr,
+                    use_bypass_wires=False,
+                    max_frontier_states=limit,
+                    query="best",
+                    initial_frontier={flat_vals: sr.one},
+                    normalize_scan_priors=True,
+                )  # type: ignore[return-value]
+
+            def _format_err_e(n_states: int) -> FrontierTooWideError:
+                assert limit is not None
+                return _format_frontier_error(
+                    plan,
+                    query="best",
+                    actual_frontier_states=n_states,
+                    max_frontier_states=limit,
+                    step_index=sched_idx,
+                    step_live_vars=_step_live_labels(plan, step),
+                )
+
+            tr_e = eval_scan_transfer(
+                spec,
+                init_vals_e,
+                rational,
+                max_frontier_states=limit,
+                query="best",
+                normalize_step_prior=True,
+                _compile_body=_compile_body_e,
+                _run_body=_run_body_e,
+                _eval_op=_eval_op,
+                _format_limit_err=_format_err_e,
+            )
+            tmap_e = tr_e.transitions
+            layer = {}
+            for s in reachable:
+                s_in = constants[init_nid] if init_is_const else s[init_slot_e]
+                layer[s] = [
+                    (s_out, _project(s + (s_out,), step.keep_indices), ew)
+                    for s_out, ew in tmap_e.get(s_in, ())
+                ]
         elif step.kind == "WEIGHT":
             mass = ProbabilitySemiring().coerce(val)
             if mass:
@@ -2427,9 +2767,24 @@ def _edges(
 
 
 def _is_assignment(step: Step) -> bool:
-    return step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD") or (
+    return step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "SCAN") or (
         step.kind == "OP" and step.node.op in ("AFFINE_MOD", "AFFINE_BIT", "AFFINE_XOR")
     )
+
+
+def _bernoulli_indices(dom: Sequence[Any]) -> tuple[int, int] | None:
+    """Return `(idx_0, idx_1)` if `dom` is a 2-value Bernoulli `{0, 1}` / `{False, True}` domain."""
+    if len(dom) != 2:
+        return None
+    a, b = dom
+    if type(a) not in (int, bool) or type(b) not in (int, bool):
+        return None
+    ia, ib = int(a), int(b)
+    if ia == 0 and ib == 1:
+        return (0, 1)
+    if ia == 1 and ib == 0:
+        return (1, 0)
+    return None
 
 
 def _partition(
@@ -2437,6 +2792,7 @@ def _partition(
     *,
     query: str | None = None,
     max_frontier_states: int | None = None,
+    include_zero_bernoulli: bool = False,
     _stats: _StatsTracker | None = None,
 ) -> tuple[list[dict[State, list[tuple[Any, State, Any]]]], list[dict[State, Any]], bool]:
     """Record reachable transitions, then sum completion masses backwards.
@@ -2482,15 +2838,20 @@ def _partition(
                 weights = scaled.choice_weights[node.nid]
             else:
                 domain, weights = node.data
+            keep_zero_branch = (
+                include_zero_bernoulli
+                and kind == "CHOOSE"
+                and _bernoulli_indices(domain) is not None
+            )
             if weights is None or kind == "DECIDE":
                 active_pairs = [(val, one_mass) for val in domain]
             elif use_int:
-                active_pairs = [(val, w) for val, w in zip(domain, weights) if w]
+                active_pairs = [(val, w) for val, w in zip(domain, weights) if w or keep_zero_branch]
             else:
                 active_pairs = []
                 for val, w in zip(domain, weights):
                     m = prob_sr.coerce(w)
-                    if m:
+                    if m or keep_zero_branch:
                         active_pairs.append((val, m))
 
             keep_mode, keep_fn = _compile_keep_append(n_in, keep)
@@ -2508,6 +2869,96 @@ def _partition(
                     else:
                         ns = keep_fn(s, val)  # type: ignore[misc]
                     edges.append((val, ns, m))
+                    if _stats is not None:
+                        expanded += 1
+                        if ns in nxt_frontier:
+                            merged += 1
+                    nxt_frontier.add(ns)
+                    if max_frontier_states is not None and len(nxt_frontier) > max_frontier_states:
+                        raise _format_frontier_error(
+                            plan,
+                            query=query,
+                            actual_frontier_states=len(nxt_frontier),
+                            max_frontier_states=max_frontier_states,
+                            step_index=step_idx,
+                            step_live_vars=_step_live_labels(plan, step),
+                        )
+                layer[s] = edges
+        elif kind == "SCAN":
+            spec = node.data
+            init_nid = node.args[0]
+            init_is_const = init_nid in constants
+            if init_is_const:
+                init_vals = [constants[init_nid]]
+                init_slot = -1
+            else:
+                init_slot = step.in_index[init_nid]
+                init_vals = list(dict.fromkeys(s[init_slot] for s in frontier))
+
+            def _compile_body_p(body_prog: TracedProgram, in_nids: tuple[int, ...]) -> CompiledPlan:
+                return compile_program(
+                    body_prog,
+                    keep_output=True,
+                    use_abelian_pass=False,
+                    use_geometric_planner=False,
+                    input_nids=in_nids,
+                )
+
+            def _run_body_p(
+                body_plan: CompiledPlan,
+                flat_vals: tuple[Any, ...],
+                sr: Semiring[Any],
+            ) -> dict[tuple[Any, ...], Any]:
+                return run_forward(
+                    body_plan,
+                    sr,
+                    use_bypass_wires=False,
+                    max_frontier_states=max_frontier_states,
+                    query=query,
+                    initial_frontier={flat_vals: sr.one},
+                    normalize_scan_priors=True,
+                )  # type: ignore[return-value]
+
+            def _format_err_p(n_states: int) -> FrontierTooWideError:
+                assert max_frontier_states is not None
+                return _format_frontier_error(
+                    plan,
+                    query=query,
+                    actual_frontier_states=n_states,
+                    max_frontier_states=max_frontier_states,
+                    step_index=step_idx,
+                    step_live_vars=_step_live_labels(plan, step),
+                )
+
+            tr = eval_scan_transfer(
+                spec,
+                init_vals,
+                prob_sr,
+                max_frontier_states=max_frontier_states,
+                query=query,
+                normalize_step_prior=True,
+                _compile_body=_compile_body_p,
+                _run_body=_run_body_p,
+                _eval_op=_eval_op,
+                _format_limit_err=_format_err_p,
+            )
+            tmap = tr.transitions
+            keep_mode, keep_fn = _compile_keep_append(n_in, keep)
+            for s in frontier:
+                s_in = constants[init_nid] if init_is_const else s[init_slot]
+                edges = []
+                for s_out, ew in tmap.get(s_in, ()):
+                    if keep_mode == "append":
+                        ns = s + (s_out,)
+                    elif keep_mode == "identity":
+                        ns = s
+                    elif keep_mode == "empty":
+                        ns = ()
+                    elif keep_mode == "only_val":
+                        ns = (s_out,)
+                    else:
+                        ns = keep_fn(s, s_out)  # type: ignore[misc]
+                    edges.append((s_out, ns, ew))
                     if _stats is not None:
                         expanded += 1
                         if ns in nxt_frontier:
@@ -2667,13 +3118,22 @@ def _partition(
 def run_marginals(
     prog: TracedProgram,
     *,
+    target_nids: Sequence[int] | None = None,
     max_frontier_states: int | None = DEFAULT_MAX_FRONTIER_STATES,
     memory_budget_mb: float | None = None,
     max_cut_bits: float | None = None,
+    planner: str = "auto",
     return_stats: bool = False,
 ) -> dict[int, dict[Any, Fraction]] | tuple[dict[int, dict[Any, Fraction]], ExecutionStats]:
-    """Combine prefix and suffix masses once per edge for every choice."""
-    plan = compile_program(prog, keep_output=False, keep_assignments=True)
+    """Combine prefix and suffix masses once per edge for every choice or target expression."""
+    target_set = frozenset(target_nids) if target_nids is not None else None
+    plan = compile_program(
+        prog,
+        keep_output=False,
+        keep_assignments=True,
+        extra_roots=target_nids if target_nids is not None else (),
+        planner=planner,
+    )
     t0 = time.perf_counter() if return_stats else 0.0
     tracker = _StatsTracker() if return_stats else None
     limit = check_plan_budget(
@@ -2700,9 +3160,19 @@ def run_marginals(
     total = back[0][()]
     prefix: dict[State, Any] = {(): 1 if use_int else Fraction(1)}
     result: dict[int, dict[Any, Fraction]] = {}
+    if target_set is not None:
+        for nid in target_set:
+            if prog.nodes[nid].op == "CONST":
+                result[nid] = {prog.nodes[nid].data: Fraction(1)}
     for t, step in enumerate(plan.steps):
         nxt: dict[State, Any] = {}
-        is_assign = _is_assignment(step)
+        if target_set is None:
+            record = _is_assignment(step)
+        else:
+            record = (
+                step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "SCAN", "OP")
+                and step.nid in target_set
+            )
         masses: dict[Any, Any] = {}
         layer = transitions[t]
         back_next = back[t + 1]
@@ -2714,11 +3184,11 @@ def run_marginals(
                 mass = prior * weight
                 prev_n = nxt.get(ns)
                 nxt[ns] = mass if prev_n is None else prev_n + mass
-                if is_assign:
+                if record:
                     contrib = mass * bn
                     prev_m = masses.get(val)
                     masses[val] = contrib if prev_m is None else prev_m + contrib
-        if masses:
+        if record and masses:
             if use_int:
                 result[step.nid] = {v: Fraction(w, total) for v, w in masses.items()}
             else:
@@ -2738,17 +3208,372 @@ def run_marginals(
     return result
 
 
+def run_sensitivity(
+    prog: TracedProgram,
+    *,
+    max_frontier_states: int | None = DEFAULT_MAX_FRONTIER_STATES,
+    memory_budget_mb: float | None = None,
+    max_cut_bits: float | None = None,
+    planner: str = "auto",
+    return_stats: bool = False,
+) -> (
+    tuple[Fraction, dict[int, tuple[Fraction, Fraction, Fraction]]]
+    | tuple[tuple[Fraction, dict[int, tuple[Fraction, Fraction, Fraction]]], ExecutionStats]
+):
+    """Compute exact baseline P(E) and `(p_i, P(E | X_i=0), P(E | X_i=1))` for all Bernoulli choices in one pass."""
+    plan = compile_program(
+        prog,
+        keep_output=False,
+        keep_assignments=True,
+        use_abelian_pass=False,
+        planner=planner,
+    )
+    if plan.has_decisions:
+        raise TypeError("sensitivity() does not support decide().")
+    t0 = time.perf_counter() if return_stats else 0.0
+    tracker = _StatsTracker() if return_stats else None
+    limit = check_plan_budget(
+        plan,
+        query="sensitivity",
+        max_frontier_states=max_frontier_states,
+        memory_budget_mb=memory_budget_mb,
+        max_cut_bits=max_cut_bits,
+    )
+    transitions, back, use_int = _partition(
+        plan,
+        query="sensitivity",
+        max_frontier_states=limit,
+        include_zero_bernoulli=True,
+        _stats=tracker,
+    )
+    prob_sr = ProbabilitySemiring()
+    scaled = _prepare_scaled_int_masses(plan) if use_int else None
+
+    bernoulli_info: dict[int, tuple[Fraction, Any]] = {}  # nid -> (p_i, prior_sum_i)
+    if use_int and scaled is not None:
+        total_denom: Any = scaled.extra_denom_scale
+        for step in plan.steps:
+            if step.kind == "CHOOSE":
+                dom, _ = step.node.data
+                sw = scaled.choice_weights.get(step.nid)
+                s_i: Any = len(dom) if sw is None else sum(sw)
+                total_denom *= s_i
+                b_idx = _bernoulli_indices(dom)
+                if b_idx is not None:
+                    i0, i1 = b_idx
+                    p_i = Fraction(1, 2) if sw is None else Fraction(sw[i1], s_i)
+                    bernoulli_info[step.nid] = (p_i, s_i)
+        raw_total = back[0].get((), 0) if back else 0
+        base_prob = Fraction(raw_total, total_denom) if total_denom != 0 else Fraction(0)
+    else:
+        total_denom = Fraction(1)
+        for step in plan.steps:
+            if step.kind == "CHOOSE":
+                dom, wts = step.node.data
+                if wts is None:
+                    s_i = Fraction(len(dom))
+                    coerced_wts = None
+                else:
+                    coerced_wts = [prob_sr.coerce(w) for w in wts]
+                    s_i = sum(coerced_wts, Fraction(0))
+                total_denom *= s_i
+                b_idx = _bernoulli_indices(dom)
+                if b_idx is not None:
+                    i0, i1 = b_idx
+                    p_i = Fraction(1, 2) if coerced_wts is None else (coerced_wts[i1] / s_i)
+                    bernoulli_info[step.nid] = (p_i, s_i)
+        raw_total = back[0].get((), Fraction(0)) if back else Fraction(0)
+        base_prob = (raw_total / total_denom) if total_denom != 0 else Fraction(0)
+
+    sens_map: dict[int, tuple[Fraction, Fraction, Fraction]] = {}
+    if not transitions:
+        for nid, (p_i, _) in bernoulli_info.items():
+            sens_map[nid] = (p_i, Fraction(0), Fraction(0))
+        payload = (base_prob, sens_map)
+        if return_stats:
+            assert tracker is not None
+            return payload, tracker.freeze(
+                query="sensitivity",
+                program_name=plan.program_name,
+                backend="forward_backward",
+                planning_time_s=plan.planning_time_s,
+                execution_time_s=time.perf_counter() - t0,
+                num_steps=len(plan.steps),
+                plan=plan,
+            )
+        return payload
+
+    zero_val: Any = 0 if use_int else Fraction(0)
+    prefix: dict[State, Any] = {(): 1 if use_int else Fraction(1)}
+    for t, step in enumerate(plan.steps):
+        if not prefix:
+            break
+        nxt: dict[State, Any] = {}
+        layer = transitions[t]
+        back_next = back[t + 1]
+        is_bern = step.kind == "CHOOSE" and step.nid in bernoulli_info
+        flow0 = zero_val
+        flow1 = zero_val
+        for state, prior in prefix.items():
+            for val, ns, w in layer[state]:
+                if w:
+                    mass = prior * w
+                    prev_n = nxt.get(ns)
+                    nxt[ns] = mass if prev_n is None else prev_n + mass
+                if is_bern:
+                    bn = back_next.get(ns)
+                    if bn is not None:
+                        contrib = prior * bn
+                        if int(val) == 1:
+                            flow1 += contrib
+                        else:
+                            flow0 += contrib
+        if is_bern:
+            p_i, s_i = bernoulli_info[step.nid]
+            if use_int:
+                denom_minus_i = total_denom // s_i
+                p0 = Fraction(flow0, denom_minus_i) if denom_minus_i != 0 else Fraction(0)
+                p1 = Fraction(flow1, denom_minus_i) if denom_minus_i != 0 else Fraction(0)
+            else:
+                denom_minus_i = total_denom / s_i
+                p0 = (flow0 / denom_minus_i) if denom_minus_i != 0 else Fraction(0)
+                p1 = (flow1 / denom_minus_i) if denom_minus_i != 0 else Fraction(0)
+            sens_map[step.nid] = (p_i, p0, p1)
+        prefix = nxt
+
+    for nid, (p_i, _) in bernoulli_info.items():
+        if nid not in sens_map:
+            sens_map[nid] = (p_i, Fraction(0), Fraction(0))
+
+    payload = (base_prob, sens_map)
+    if return_stats:
+        assert tracker is not None
+        return payload, tracker.freeze(
+            query="sensitivity",
+            program_name=plan.program_name,
+            backend="forward_backward",
+            planning_time_s=plan.planning_time_s,
+            execution_time_s=time.perf_counter() - t0,
+            num_steps=len(plan.steps),
+            plan=plan,
+        )
+    return payload
+
+
+def _has_uniform_path_weights(prog: TracedProgram) -> bool:
+    """Return True if all surviving paths in `prog` have equal weight (uniform distribution)."""
+    if prog.weights:
+        return False
+    for node in prog.nodes:
+        if node.op == "CHOOSE" and node.data[1] is not None:
+            nonzero = [w for w in node.data[1] if w != 0]
+            if len(nonzero) >= 2 and any(w != nonzero[0] for w in nonzero[1:]):
+                return False
+    return True
+
+
+def _unrank_from_partition(
+    k: int,
+    plan: CompiledPlan,
+    transitions: list[dict[State, list[tuple[Any, State, Any]]]],
+    z_back: list[dict[State, Any]],
+    step_choice_nid: Sequence[int | None],
+) -> dict[int, Any]:
+    """Decode the `k`-th valid path (0-indexed) from unweighted integer `_partition` tables."""
+    state: State = ()
+    assignment: dict[int, Any] = {}
+    for t in range(len(plan.steps)):
+        edges = transitions[t][state]
+        zb_next = z_back[t + 1]
+        cid = step_choice_nid[t]
+        if cid is not None:
+            for val, ns, _ in edges:
+                c = zb_next.get(ns)
+                if c is None:
+                    continue
+                if k < c:
+                    assignment[cid] = val
+                    state = ns
+                    break
+                k -= c
+            else:
+                raise RuntimeError("Unrank index exceeded suffix count")
+        else:
+            for _, ns, _ in edges:
+                if ns in zb_next:
+                    state = ns
+                    break
+            else:
+                raise RuntimeError("Unrank encountered dead deterministic step")
+    return assignment
+
+
+class CombinatorialRanker:
+    """Reusable trace-order exact combinatorial ranker/unranker built on `_partition()`."""
+
+    def __init__(
+        self,
+        orig_prog: TracedProgram,
+        plan: CompiledPlan,
+        transitions: list[dict[State, list[tuple[Any, State, Any]]]],
+        back: list[dict[State, Any]],
+    ) -> None:
+        self.orig_prog = orig_prog
+        self.plan = plan
+        self.transitions = transitions
+        self.back = back
+        self.total: int = int(back[0].get((), 0)) if back else 0
+        self.choice_nids: tuple[int, ...] = tuple(
+            n.nid for n in orig_prog.nodes if n.op == "CHOOSE"
+        )
+        self.step_choice_nid: tuple[int | None, ...] = tuple(
+            s.nid if s.kind == "CHOOSE" else None for s in plan.steps
+        )
+        self.output_nodes = dependency_order(
+            orig_prog.nodes,
+            [] if orig_prog.output_nid is None else [orig_prog.output_nid],
+        )
+
+    def unrank_assignment(self, k: int) -> dict[int, Any]:
+        """Return `{choice_nid: value}` for the `k`-th valid path in canonical trace order."""
+        if type(k) is not int:
+            raise TypeError(f"unrank() index must be an int, got {type(k).__name__}")
+        if self.total == 0:
+            raise IndexError("Cannot unrank from a program with zero valid paths.")
+        orig_k = k
+        if k < 0:
+            k += self.total
+        if k < 0 or k >= self.total:
+            raise IndexError(f"Rank {orig_k} out of range for {self.total} valid paths.")
+        return _unrank_from_partition(
+            k,
+            self.plan,
+            self.transitions,
+            self.back,
+            self.step_choice_nid,
+        )
+
+    def eval_assignment(self, assignment: dict[int, Any]) -> Any:
+        """Evaluate the program's output on a concrete `{choice_nid: value}` assignment."""
+        return eval_concrete(
+            self.output_nodes,
+            self.orig_prog.output_nid,
+            self.orig_prog.output_structure,
+            assignment,
+        )
+
+    def unrank(self, k: int, *, choice_names: Sequence[str] | None = None) -> Any:
+        """Return the `k`-th valid outcome (or `{choice_name: value}` if the program returns None)."""
+        assignment = self.unrank_assignment(k)
+        if self.orig_prog.output_nid is not None:
+            return self.eval_assignment(assignment)
+        if choice_names is not None:
+            return {name: assignment[nid] for name, nid in zip(choice_names, self.choice_nids)}
+        return {
+            (self.orig_prog.nodes[nid].name or f"choice_{i}"): assignment[nid]
+            for i, nid in enumerate(self.choice_nids)
+        }
+
+    def rank_assignment(self, assignment: dict[int, Any]) -> int:
+        """Return the canonical trace-order rank of a concrete `{choice_nid: value}` assignment."""
+        if self.total == 0:
+            raise ValueError("Program has zero valid paths.")
+        state: State = ()
+        rank_acc = 0
+        for t, step in enumerate(self.plan.steps):
+            edges = self.transitions[t][state]
+            zb_next = self.back[t + 1]
+            cid = self.step_choice_nid[t]
+            if cid is not None:
+                if cid not in assignment:
+                    raise ValueError(f"Missing choice assignment for node #{cid}.")
+                target_val = assignment[cid]
+                # Prefer exact type match when domain mixes bool/int values like False and 0.
+                has_exact_type = any(
+                    ns in zb_next and val == target_val and type(val) is type(target_val)
+                    for val, ns, _ in edges
+                )
+                matched = False
+                for val, ns, _ in edges:
+                    c = zb_next.get(ns)
+                    if c is None:
+                        continue
+                    is_match = (
+                        (val == target_val and type(val) is type(target_val))
+                        if has_exact_type
+                        else (val == target_val)
+                    )
+                    if is_match:
+                        state = ns
+                        matched = True
+                        break
+                    rank_acc += c
+                if not matched:
+                    raise ValueError("Target is not a valid path of this program.")
+            else:
+                matched = False
+                for _, ns, _ in edges:
+                    if ns in zb_next:
+                        state = ns
+                        matched = True
+                        break
+                if not matched:
+                    raise ValueError("Target does not satisfy program constraints.")
+        return rank_acc
+
+
+def build_ranker(
+    orig_prog: TracedProgram,
+    unweighted_prog: TracedProgram,
+    *,
+    max_frontier_states: int | None = DEFAULT_MAX_FRONTIER_STATES,
+    memory_budget_mb: float | None = None,
+    max_cut_bits: float | None = None,
+) -> CombinatorialRanker:
+    """Compile a canonical trace-order `CombinatorialRanker` using exact integer `_partition()` counts."""
+    if any(n.op == "DECIDE" for n in orig_prog.nodes):
+        raise TypeError("rank()/unrank() do not support decide().")
+    plan = compile_program(
+        unweighted_prog,
+        keep_output=False,
+        keep_assignments=True,
+        use_abelian_pass=False,
+        use_geometric_planner=False,
+        planner="trace",
+    )
+    limit = check_plan_budget(
+        plan,
+        query="unrank",
+        max_frontier_states=max_frontier_states,
+        memory_budget_mb=memory_budget_mb,
+        max_cut_bits=max_cut_bits,
+    )
+    transitions, back, _ = _partition(plan, query="unrank", max_frontier_states=limit)
+    return CombinatorialRanker(orig_prog, plan, transitions, back)
+
+
 def run_sample(
     prog: TracedProgram,
     n: int = 1,
     *,
+    replace: bool = True,
     seed: int | None = None,
     max_frontier_states: int | None = DEFAULT_MAX_FRONTIER_STATES,
     memory_budget_mb: float | None = None,
     max_cut_bits: float | None = None,
     return_stats: bool = False,
 ) -> list[Any] | tuple[list[Any], ExecutionStats]:
-    """Draw independent samples with exact integer tickets for rational masses."""
+    """Draw `n` exact samples (with or without replacement) from valid execution paths."""
+    if not replace:
+        return _run_sample_without_replacement(
+            prog,
+            n=n,
+            seed=seed,
+            max_frontier_states=max_frontier_states,
+            memory_budget_mb=memory_budget_mb,
+            max_cut_bits=max_cut_bits,
+            return_stats=return_stats,
+        )
     plan = compile_program(
         prog,
         keep_output=False,
@@ -2843,6 +3668,481 @@ def run_sample(
     return samples
 
 
+def _sample_distinct_ranks(rng: random.Random, total: int, k: int) -> list[int]:
+    """Sample `k` distinct integers uniformly from `0..total-1`, supporting arbitrary-precision `total`."""
+    if total <= sys.maxsize:
+        return rng.sample(range(total), k)
+    selected: set[int] = set()
+    out: list[int] = []
+    start = total - k
+    for j in range(start, total):
+        t = rng.randrange(j + 1)
+        pick = j if t in selected else t
+        selected.add(pick)
+        out.append(pick)
+    rng.shuffle(out)
+    return out
+
+
+def _run_sample_without_replacement(
+    prog: TracedProgram,
+    n: int,
+    *,
+    seed: int | None = None,
+    max_frontier_states: int | None = DEFAULT_MAX_FRONTIER_STATES,
+    memory_budget_mb: float | None = None,
+    max_cut_bits: float | None = None,
+    return_stats: bool = False,
+) -> list[Any] | tuple[list[Any], ExecutionStats]:
+    """Exact without-replacement sampling via distinct random ranks (uniform) or prefix-trie subtraction (weighted)."""
+    if any(nd.op == "DECIDE" for nd in prog.nodes):
+        raise TypeError("Cannot call `sample()` on a program with `decide()` nodes; use `best()`.")
+    plan = compile_program(
+        prog,
+        keep_output=False,
+        keep_assignments=True,
+        use_abelian_pass=False,
+    )
+    t0 = time.perf_counter() if return_stats else 0.0
+    tracker = _StatsTracker() if return_stats else None
+    limit = check_plan_budget(
+        plan,
+        query="sample",
+        max_frontier_states=max_frontier_states,
+        memory_budget_mb=memory_budget_mb,
+        max_cut_bits=max_cut_bits,
+    )
+    transitions, z_back, use_int = _partition(plan, query="sample", max_frontier_states=limit, _stats=tracker)
+    if not z_back[0]:
+        raise ValueError("Cannot sample from a program with zero valid paths.")
+
+    num_steps = len(plan.steps)
+    step_choice_nid = [s.nid if s.kind == "CHOOSE" else None for s in plan.steps]
+    output_nodes = dependency_order(prog.nodes, [] if prog.output_nid is None else [prog.output_nid])
+    rng = random.Random(seed)
+    samples: list[Any] = []
+
+    if _has_uniform_path_weights(prog) and use_int:
+        # All surviving paths have identical positive integer weight `unit_mass`.
+        unit_mass = 1
+        for step in plan.steps:
+            if step.kind == "CHOOSE" and step.node.data[1] is not None:
+                # Find the constant nonzero weight for this choice in `transitions`.
+                for edges in transitions[plan.steps.index(step)].values():
+                    if edges:
+                        unit_mass *= edges[0][2]
+                        break
+        total_paths = z_back[0][()] // unit_mass
+        if n > total_paths:
+            raise ValueError(
+                f"Cannot draw {n} samples without replacement from only {total_paths} valid paths."
+            )
+        # Scale down z_back by remaining unit_mass factor or directly use integer ranks scaled by unit_mass.
+        if unit_mass == 1:
+            ranks = _sample_distinct_ranks(rng, total_paths, n)
+            for k in ranks:
+                assignment = _unrank_from_partition(k, plan, transitions, z_back, step_choice_nid)
+                samples.append(eval_concrete(output_nodes, prog.output_nid, prog.output_structure, assignment))
+        else:
+            # Uniform nonzero constant weights: divide each layer's suffix count to pure path counts.
+            # Suffix factor from step t onwards:
+            suffix_unit = [1] * (num_steps + 1)
+            for t in reversed(range(num_steps)):
+                w_step = 1
+                if plan.steps[t].kind == "CHOOSE" and plan.steps[t].node.data[1] is not None:
+                    for edges in transitions[t].values():
+                        if edges:
+                            w_step = edges[0][2]
+                            break
+                suffix_unit[t] = suffix_unit[t + 1] * w_step
+            count_back = [
+                {st: m // suffix_unit[t] for st, m in layer.items()}
+                for t, layer in enumerate(z_back)
+            ]
+            ranks = _sample_distinct_ranks(rng, total_paths, n)
+            for k in ranks:
+                assignment = _unrank_from_partition(k, plan, transitions, count_back, step_choice_nid)
+                samples.append(eval_concrete(output_nodes, prog.output_nid, prog.output_structure, assignment))
+        if return_stats:
+            assert tracker is not None
+            return samples, tracker.freeze(
+                query="sample",
+                program_name=plan.program_name,
+                backend="unrank_without_replacement",
+                planning_time_s=plan.planning_time_s,
+                execution_time_s=time.perf_counter() - t0,
+                num_steps=num_steps,
+                plan=plan,
+            )
+        return samples
+
+    # General exact weighted without-replacement sampling via prefix-trie mass subtraction.
+    zero_m: Any = 0 if use_int else Fraction(0)
+    one_m: Any = 1 if use_int else Fraction(1)
+    trie_removed: list[Any] = [zero_m]
+    trie_children: list[dict[int, int]] = [{}]
+    total_mass = z_back[0][()]
+    randrange = rng.randrange
+    bisect_right = bisect.bisect_right
+
+    for _ in range(n):
+        if total_mass - trie_removed[0] <= 0:
+            raise ValueError(
+                f"Cannot draw {n} samples without replacement: fewer than {n} valid paths exist."
+            )
+        state: State = ()
+        pre_w: Any = one_m
+        trie_node = 0
+        path_nodes = [0]
+        assignment: dict[int, Any] = {}
+        for t in range(num_steps):
+            edges = transitions[t][state]
+            zb_next = z_back[t + 1]
+            children_map = trie_children[trie_node]
+            cands: list[tuple[int, Any, State, Any, Any]] = []
+            for e_idx, (cv, ns, ew) in enumerate(edges):
+                zb_val = zb_next.get(ns)
+                if zb_val is None:
+                    continue
+                orig_m = pre_w * ew * zb_val
+                child_id = children_map.get(e_idx)
+                rem_m = trie_removed[child_id] if child_id is not None else zero_m
+                avail = orig_m - rem_m
+                if avail > 0:
+                    cands.append((e_idx, cv, ns, ew, avail))
+            if not cands:
+                raise ValueError(
+                    f"Cannot draw {n} samples without replacement: fewer than {n} valid paths exist."
+                )
+            if len(cands) == 1:
+                chosen_idx, cval, nxt_state, chosen_ew, _ = cands[0]
+            else:
+                if use_int:
+                    tickets = [c[4] for c in cands]
+                else:
+                    scale = math.lcm(*(c[4].denominator for c in cands))
+                    tickets = [c[4].numerator * (scale // c[4].denominator) for c in cands]
+                cum: list[int] = []
+                running = 0
+                for tk in tickets:
+                    running += tk
+                    cum.append(running)
+                pick = bisect_right(cum, randrange(running))
+                chosen_idx, cval, nxt_state, chosen_ew, _ = cands[pick]
+            cid = step_choice_nid[t]
+            if cid is not None:
+                assignment[cid] = cval
+            pre_w = pre_w * chosen_ew
+            state = nxt_state
+            child_id = children_map.get(chosen_idx)
+            if child_id is None:
+                child_id = len(trie_removed)
+                children_map[chosen_idx] = child_id
+                trie_removed.append(zero_m)
+                trie_children.append({})
+            trie_node = child_id
+            path_nodes.append(trie_node)
+        for nid_t in path_nodes:
+            trie_removed[nid_t] += pre_w
+        samples.append(eval_concrete(output_nodes, prog.output_nid, prog.output_structure, assignment))
+
+    if return_stats:
+        assert tracker is not None
+        return samples, tracker.freeze(
+            query="sample",
+            program_name=plan.program_name,
+            backend="weighted_without_replacement",
+            planning_time_s=plan.planning_time_s,
+            execution_time_s=time.perf_counter() - t0,
+            num_steps=num_steps,
+            plan=plan,
+        )
+    return samples
+
+
+@dataclass(frozen=True)
+class PolicyTrajectory:
+    """Single execution trajectory sampled by following an optimal `Policy`."""
+
+    output: Any
+    decisions: dict[str, Any]
+    choices: dict[str, Any]
+    states: dict[str, FrozenDict]
+
+
+@dataclass(frozen=True)
+class _PolicyStep:
+    """Compact on-policy transition layer retained by `Policy` for `.dist()` / `.sample()`."""
+
+    kind: str  # "DECIDE", "CHOOSE", "SCAN", "DET"
+    name: str | None
+    transitions: dict[State, Any]
+    state_map: dict[State, FrozenDict] | None = None
+
+
+class _PolicyTable(dict[FrozenDict, Any]):
+    """Dict of `FrozenDict -> action` that also accepts plain `dict` keys in lookups."""
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, dict):
+            key = freeze_key(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key: object) -> bool:
+        if isinstance(key, dict):
+            key = freeze_key(key)
+        return super().__contains__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if isinstance(key, dict):
+            key = freeze_key(key)
+        return super().get(key, default)
+
+
+class Policy:
+    """Callable optimal state-action policy computed by `best()`.
+
+    Supports direct state-action queries (`policy.action(name, **state)` or
+    `policy(name, **state)`), full Bellman policy table inspection (`policy.table()`),
+    exact outcome distributions under the optimal policy (`policy.dist()`), and
+    zero-rejection exact trajectory sampling (`policy.sample(n)`).
+    """
+
+    __slots__ = (
+        "_decision_names",
+        "_state_keys",
+        "_tables",
+        "_ambiguous",
+        "_on_policy_steps",
+        "_output_nid",
+        "_output_structure",
+        "_constants",
+        "_sample_cache",
+    )
+
+    def __init__(
+        self,
+        decision_names: tuple[str, ...],
+        state_keys: dict[str, tuple[str, ...]],
+        tables: dict[str, dict[FrozenDict, Any]],
+        ambiguous: dict[str, dict[FrozenDict, tuple[Any, ...]]],
+        on_policy_steps: tuple[_PolicyStep, ...],
+        output_nid: int | None,
+        output_structure: Any,
+        constants: dict[int, Any],
+    ) -> None:
+        self._decision_names = decision_names
+        self._state_keys = state_keys
+        self._tables = tables
+        self._ambiguous = ambiguous
+        self._on_policy_steps = on_policy_steps
+        self._output_nid = output_nid
+        self._output_structure = output_structure
+        self._constants = constants
+        self._sample_cache: dict[tuple[int, State], tuple[list[int], int]] = {}
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Ordered tuple of decision names covered by this policy."""
+        return self._decision_names
+
+    def state_keys(self, name: str) -> tuple[str, ...]:
+        """Return the state variable names expected for decision `name`."""
+        if name not in self._state_keys:
+            avail = ", ".join(repr(n) for n in self._decision_names) or "(none)"
+            raise KeyError(f"Unknown decision {name!r}; available decisions: {avail}")
+        return self._state_keys[name]
+
+    def action(
+        self,
+        name: str,
+        state: Mapping[str, Any] | None = None,
+        /,
+        **state_kwargs: Any,
+    ) -> Any:
+        """Return the exact optimal action for decision `name` at the given `state`."""
+        if name not in self._tables:
+            avail = ", ".join(repr(n) for n in self._decision_names) or "(none)"
+            raise KeyError(f"Unknown decision {name!r}; available decisions: {avail}")
+        merged: dict[str, Any] = {}
+        if state is not None:
+            if not isinstance(state, Mapping):
+                raise TypeError("policy.action() state must be a mapping")
+            merged.update(state)
+        for k, v in state_kwargs.items():
+            if k in merged:
+                raise TypeError(f"policy.action() got multiple values for state key {k!r}")
+            merged[k] = v
+
+        expected = self._state_keys[name]
+        missing = [k for k in expected if k not in merged]
+        extra = [k for k in merged if k not in expected]
+        if missing or extra:
+            parts: list[str] = []
+            if missing:
+                parts.append(f"missing state keys {tuple(missing)!r}")
+            if extra:
+                parts.append(f"unexpected state keys {tuple(extra)!r}")
+            raise KeyError(
+                f"State mismatch for decision {name!r} ({'; '.join(parts)}; "
+                f"expected keys: {expected!r})"
+            )
+
+        key = FrozenDict((k, freeze_key(merged[k])) for k in expected)
+        amb = self._ambiguous.get(name)
+        if amb and key in amb:
+            raise ValueError(
+                f"State {dict(key)!r} is ambiguous for decision {name!r}: distinct reachable "
+                f"frontier states map to different optimal actions {amb[key]!r}. "
+                f"Include all decision-relevant variables in decide(..., state={{...}})."
+            )
+        tbl = self._tables[name]
+        if key not in tbl:
+            raise KeyError(f"Unreachable state {dict(key)!r} for decision {name!r}")
+        return tbl[key]
+
+    def __call__(
+        self,
+        name: str,
+        state: Mapping[str, Any] | None = None,
+        /,
+        **state_kwargs: Any,
+    ) -> Any:
+        """Shorthand for `policy.action(name, state, **state_kwargs)`."""
+        return self.action(name, state, **state_kwargs)
+
+    def table(
+        self,
+        name: str | None = None,
+    ) -> dict[FrozenDict, Any] | dict[str, dict[FrozenDict, Any]]:
+        """Return the Bellman optimal state-action table for `name` (or all decisions)."""
+        if name is None:
+            return {d: _PolicyTable(tbl) for d, tbl in self._tables.items()}
+        if name not in self._tables:
+            avail = ", ".join(repr(n) for n in self._decision_names) or "(none)"
+            raise KeyError(f"Unknown decision {name!r}; available decisions: {avail}")
+        return _PolicyTable(self._tables[name])
+
+    def dist(self, *, exact: bool = True) -> Distribution:
+        """Exact probability `Distribution` over program outputs when following this optimal policy."""
+        frontier: dict[State, Fraction] = {(): Fraction(1)}
+        for pstep in self._on_policy_steps:
+            nxt: dict[State, Fraction] = {}
+            kind = pstep.kind
+            trans = pstep.transitions
+            if kind == "DECIDE":
+                for s, p in frontier.items():
+                    _, ns = trans[s]
+                    prev = nxt.get(ns)
+                    nxt[ns] = p if prev is None else prev + p
+            elif kind == "DET":
+                for s, p in frontier.items():
+                    ns = trans[s]
+                    prev = nxt.get(ns)
+                    nxt[ns] = p if prev is None else prev + p
+            else:
+                # CHOOSE or SCAN: conditional chance transition
+                for s, p in frontier.items():
+                    edges = trans[s]
+                    total_w = sum((w for _, _, w in edges), Fraction(0))
+                    if total_w == 0:
+                        continue
+                    for _, ns, w in edges:
+                        contrib = p * (w / total_w)
+                        prev = nxt.get(ns)
+                        nxt[ns] = contrib if prev is None else prev + contrib
+            frontier = nxt
+
+        out_dist: dict[Any, Fraction] = {}
+        for s, p in frontier.items():
+            raw = self._constants.get(self._output_nid, s[0] if s else None)
+            out = reconstruct_hashable_output(self._output_structure, raw)
+            prev = out_dist.get(out)
+            out_dist[out] = p if prev is None else prev + p
+        if exact:
+            return Distribution(out_dist, exact=True)
+        return Distribution({k: float(v) for k, v in out_dist.items()}, exact=False)
+
+    def _get_cum_weights(self, step_idx: int, state: State, edges: tuple[tuple[Any, State, Fraction], ...]) -> tuple[list[int], int]:
+        ck = (step_idx, state)
+        cached = self._sample_cache.get(ck)
+        if cached is not None:
+            return cached
+        denom_lcm = 1
+        for _, _, w in edges:
+            denom_lcm = math.lcm(denom_lcm, w.denominator)
+        cum: list[int] = []
+        running = 0
+        for _, _, w in edges:
+            running += w.numerator * (denom_lcm // w.denominator)
+            cum.append(running)
+        res = (cum, running)
+        self._sample_cache[ck] = res
+        return res
+
+    def sample(
+        self,
+        n: int = 1,
+        *,
+        seed: int | None = None,
+    ) -> list[PolicyTrajectory]:
+        """Draw `n` exact trajectories following this optimal policy with zero rejection."""
+        if type(n) is not int or n < 0:
+            raise ValueError("policy.sample() n must be a nonnegative integer")
+        if n == 0:
+            return []
+        rng = random.Random(seed)
+        randrange = rng.randrange
+        bisect_right = bisect.bisect_right
+        trajectories: list[PolicyTrajectory] = []
+        steps = self._on_policy_steps
+        constants = self._constants
+        out_nid = self._output_nid
+        out_struct = self._output_structure
+
+        for _ in range(n):
+            state: State = ()
+            decisions: dict[str, Any] = {}
+            choices: dict[str, Any] = {}
+            states: dict[str, FrozenDict] = {}
+            for idx, pstep in enumerate(steps):
+                kind = pstep.kind
+                if kind == "DECIDE":
+                    assert pstep.name is not None and pstep.state_map is not None
+                    act, nxt_state = pstep.transitions[state]
+                    decisions[pstep.name] = act
+                    states[pstep.name] = pstep.state_map[state]
+                    state = nxt_state
+                elif kind == "DET":
+                    state = pstep.transitions[state]
+                else:
+                    edges = pstep.transitions[state]
+                    if len(edges) == 1:
+                        act, nxt_state, _ = edges[0]
+                    else:
+                        cum, total = self._get_cum_weights(idx, state, edges)
+                        pick = bisect_right(cum, randrange(total))
+                        act, nxt_state, _ = edges[pick]
+                    if kind == "CHOOSE" and pstep.name is not None:
+                        choices[pstep.name] = act
+                    state = nxt_state
+            raw = constants.get(out_nid, state[0] if state else None)
+            output = _reconstruct_output(out_struct, raw)
+            trajectories.append(
+                PolicyTrajectory(
+                    output=output,
+                    decisions=decisions,
+                    choices=choices,
+                    states=states,
+                )
+            )
+        return trajectories
+
+    def __repr__(self) -> str:
+        total_entries = sum(len(t) for t in self._tables.values())
+        return f"Policy(decisions={len(self._decision_names)}, entries={total_entries})"
+
+
 @dataclass(frozen=True)
 class BestResult:
     """Result of exact Tropical / Expectimax optimization via `best()`."""
@@ -2850,6 +4150,127 @@ class BestResult:
     value: float | Fraction
     decisions: dict[str, Any]
     output: Any
+    policy: Policy | None = field(default=None, compare=False, repr=False)
+
+
+def _build_policy(
+    plan: CompiledPlan,
+    schedule: Sequence[tuple[Step, Any]],
+    fwd_policies: Sequence[dict[State, tuple[Any, State]]],
+    fwd_chance_layers: Sequence[dict[State, tuple[tuple[Any, State, Fraction], ...]] | None],
+    constants: dict[int, Any],
+) -> Policy:
+    decision_names: list[str] = []
+    state_keys_map: dict[str, tuple[str, ...]] = {}
+    tables: dict[str, dict[FrozenDict, Any]] = {}
+    ambiguous: dict[str, dict[FrozenDict, tuple[Any, ...]]] = {}
+    seen_d: dict[str, int] = {}
+    seen_c: dict[str, int] = {}
+
+    step_names: list[str | None] = []
+    step_state_maps: list[dict[State, FrozenDict] | None] = []
+
+    for idx, (step, _) in enumerate(schedule):
+        if step.kind == "DECIDE":
+            base = step.node.name or f"decide_{step.nid}"
+            cnt = seen_d.get(base, 0) + 1
+            seen_d[base] = cnt
+            d_name = base if cnt == 1 else f"{base}#{cnt}"
+            decision_names.append(d_name)
+            step_names.append(d_name)
+
+            pol = fwd_policies[idx]
+            if step.node.state_keys is not None:
+                keys = step.node.state_keys
+                arg_nids = step.node.args
+                in_idx = step.in_index
+                fstate_to_named: dict[State, FrozenDict] = {}
+                for fstate in pol:
+                    fstate_to_named[fstate] = FrozenDict(
+                        (
+                            k,
+                            freeze_key(
+                                constants[nid] if nid in constants else fstate[in_idx[nid]]
+                            ),
+                        )
+                        for k, nid in zip(keys, arg_nids)
+                    )
+            else:
+                used_k: dict[str, int] = {}
+                auto_keys: list[str] = []
+                for nid in step.live_in:
+                    raw_k = plan.nodes[nid].name or f"v{nid}"
+                    if raw_k in used_k:
+                        used_k[raw_k] += 1
+                        raw_k = f"{raw_k}#{nid}"
+                    else:
+                        used_k[raw_k] = 1
+                    auto_keys.append(raw_k)
+                keys = tuple(auto_keys)
+                fstate_to_named = {
+                    fstate: FrozenDict((k, freeze_key(v)) for k, v in zip(keys, fstate))
+                    for fstate in pol
+                }
+
+            state_keys_map[d_name] = keys
+            tbl: dict[FrozenDict, Any] = {}
+            amb: dict[FrozenDict, list[Any]] = {}
+            for fstate, (opt_act, _) in pol.items():
+                named = fstate_to_named[fstate]
+                if named in tbl:
+                    if tbl[named] != opt_act:
+                        alist = amb.setdefault(named, [tbl[named]])
+                        if opt_act not in alist:
+                            alist.append(opt_act)
+                else:
+                    tbl[named] = opt_act
+            tables[d_name] = tbl
+            ambiguous[d_name] = {k: tuple(v) for k, v in amb.items()}
+            step_state_maps.append(fstate_to_named)
+        elif step.kind == "CHOOSE":
+            base = step.node.name or f"choice_{step.nid}"
+            cnt = seen_c.get(base, 0) + 1
+            seen_c[base] = cnt
+            c_name = base if cnt == 1 else f"{base}#{cnt}"
+            step_names.append(c_name)
+            step_state_maps.append(None)
+        else:
+            step_names.append(None)
+            step_state_maps.append(None)
+
+    # Trim retained forward transition layers to states reachable under the optimal policy.
+    on_policy_steps: list[_PolicyStep] = []
+    on_policy: set[State] = {()}
+    for idx, (step, _) in enumerate(schedule):
+        pol = fwd_policies[idx]
+        if step.kind == "DECIDE":
+            smap_full = step_state_maps[idx]
+            assert smap_full is not None
+            trans = {s: pol[s] for s in on_policy}
+            smap = {s: smap_full[s] for s in on_policy}
+            on_policy = {ns for _, ns in trans.values()}
+            on_policy_steps.append(_PolicyStep("DECIDE", step_names[idx], trans, smap))
+        elif step.kind in ("CHOOSE", "SCAN"):
+            ch_layer = fwd_chance_layers[idx]
+            assert ch_layer is not None
+            trans = {s: ch_layer[s] for s in on_policy}
+            on_policy = {ns for edges in trans.values() for _, ns, _ in edges}
+            on_policy_steps.append(_PolicyStep(step.kind, step_names[idx], trans, None))
+        else:
+            trans = {s: pol[s][1] for s in on_policy}
+            on_policy = set(trans.values())
+            on_policy_steps.append(_PolicyStep("DET", None, trans, None))
+
+    return Policy(
+        decision_names=tuple(decision_names),
+        state_keys=state_keys_map,
+        tables=tables,
+        ambiguous=ambiguous,
+        on_policy_steps=tuple(on_policy_steps),
+        output_nid=plan.output_nid,
+        output_structure=plan.output_structure,
+        constants=constants,
+    )
 
 
 def run_expectimax(
@@ -2882,6 +4303,72 @@ def run_expectimax(
     for sched_idx, (step, block) in enumerate(schedule):
         if block is not None:
             layer = {s: block.edges(s) for s in reachable}
+        elif step.kind == "SCAN":
+            spec = step.node.data
+            init_nid = step.node.args[0]
+            init_is_const = init_nid in constants
+            if init_is_const:
+                init_vals_e = [constants[init_nid]]
+                init_slot_e = -1
+            else:
+                init_slot_e = step.in_index[init_nid]
+                init_vals_e = list(dict.fromkeys(s[init_slot_e] for s in reachable))
+
+            def _compile_body_e(body_prog: TracedProgram, in_nids: tuple[int, ...]) -> CompiledPlan:
+                return compile_program(
+                    body_prog,
+                    keep_output=True,
+                    use_abelian_pass=False,
+                    use_geometric_planner=False,
+                    input_nids=in_nids,
+                )
+
+            def _run_body_e(
+                body_plan: CompiledPlan,
+                flat_vals: tuple[Any, ...],
+                sr: Semiring[Any],
+            ) -> dict[tuple[Any, ...], Any]:
+                return run_forward(
+                    body_plan,
+                    sr,
+                    use_bypass_wires=False,
+                    max_frontier_states=limit,
+                    query="best",
+                    initial_frontier={flat_vals: sr.one},
+                    normalize_scan_priors=True,
+                )  # type: ignore[return-value]
+
+            def _format_err_e(n_states: int) -> FrontierTooWideError:
+                assert limit is not None
+                return _format_frontier_error(
+                    plan,
+                    query="best",
+                    actual_frontier_states=n_states,
+                    max_frontier_states=limit,
+                    step_index=sched_idx,
+                    step_live_vars=_step_live_labels(plan, step),
+                )
+
+            tr_e = eval_scan_transfer(
+                spec,
+                init_vals_e,
+                rational,
+                max_frontier_states=limit,
+                query="best",
+                normalize_step_prior=True,
+                _compile_body=_compile_body_e,
+                _run_body=_run_body_e,
+                _eval_op=_eval_op,
+                _format_limit_err=_format_err_e,
+            )
+            tmap_e = tr_e.transitions
+            layer = {}
+            for s in reachable:
+                s_in = constants[init_nid] if init_is_const else s[init_slot_e]
+                layer[s] = [
+                    (s_out, _project(s + (s_out,), step.keep_indices), ew)
+                    for s_out, ew in tmap_e.get(s_in, ())
+                ]
         elif step.kind == "WEIGHT":
             # A signed or zero payoff multiplier does not remove a strategy.
             layer = {}
@@ -2917,29 +4404,38 @@ def run_expectimax(
             raise ValueError("No feasible paths satisfy `require(...)` constraints.")
 
     # Keep only adjacent value layers. Store one successor per feasible state
-    # for the witness, including the first surviving outcome at chance nodes.
+    # for the witness, including the first surviving outcome at chance nodes,
+    # and retain feasible chance transitions to construct the callable `Policy`.
     values: dict[State, int | Fraction] = {}
     for state in reachable:
         raw = constants.get(plan.output_nid, state[0] if state else 0)
         values[state] = raw if type(raw) is int else rational.coerce(raw)
     scale = 1
-    policies = []
+    policies: list[dict[State, tuple[Any, State]]] = []
+    chance_layers: list[dict[State, tuple[tuple[Any, State, Fraction], ...]] | None] = []
     for step, _ in reversed(schedule):
         current: dict[State, int | Fraction] = {}
-        policy = {}
-        denominators = {}
+        policy: dict[State, tuple[Any, State]] = {}
+        denominators: dict[State, int | Fraction] = {}
+        ch_layer: dict[State, tuple[tuple[Any, State, Fraction], ...]] | None = (
+            {} if step.kind in ("CHOOSE", "SCAN") else None
+        )
         for state, edges in transitions.pop().items():
-            if step.kind == "CHOOSE":
+            if step.kind in ("CHOOSE", "SCAN"):
                 mass = score = 0
+                surviving: list[tuple[Any, State, Fraction]] = []
                 for action, ns, w in edges:
                     if ns in values:
                         if not mass:
                             policy[state] = (action, ns)
                         score += w * values[ns]
                         mass += w
+                        surviving.append((action, ns, w if isinstance(w, Fraction) else Fraction(w)))
                 if mass:
                     current[state] = score
                     denominators[state] = mass
+                    assert ch_layer is not None
+                    ch_layer[state] = tuple(surviving)
             elif step.kind == "DECIDE":
                 maximize = step.node.data[1] == "max"
                 for action, ns, _ in edges:
@@ -2966,18 +4462,22 @@ def run_expectimax(
                     current[s] = Fraction(current[s], d)
         values = current
         policies.append(policy)
+        chance_layers.append(ch_layer)
 
     if () not in values:
         raise ValueError("No feasible strategy satisfies all `require(...)` constraints.")
+    fwd_policies = list(reversed(policies))
+    fwd_chance_layers = list(reversed(chance_layers))
     decisions = {}
     state = ()
-    for (step, _), policy in zip(schedule, reversed(policies)):
+    for (step, _), policy in zip(schedule, fwd_policies):
         action, state = policy[state]
         if step.kind == "DECIDE":
             decisions[step.node.name or f"decide_{step.nid}"] = action
     raw = constants.get(plan.output_nid, state[0] if state else None)
     output = _reconstruct_output(plan.output_structure, raw)
-    result = BestResult(Fraction(values[()], scale), decisions, output)
+    policy_obj = _build_policy(plan, schedule, fwd_policies, fwd_chance_layers, constants)
+    result = BestResult(Fraction(values[()], scale), decisions, output, policy=policy_obj)
     if return_stats:
         assert tracker is not None
         return result, tracker.freeze(

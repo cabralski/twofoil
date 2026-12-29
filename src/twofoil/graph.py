@@ -1054,7 +1054,7 @@ def plan_matrix_tree(prog: TracedProgram) -> MatrixTreePlan | None:
         return None
     if prog.weights:
         return None
-    if any(n.op == "DECIDE" for n in prog.nodes):
+    if any(n.op in ("DECIDE", "SCAN", "INPUT") for n in prog.nodes):
         return None
     # Ensure no extra constraints exist outside the spanning-tree constraint itself.
     spec_reqs = set(spec.require_nids)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins as _builtins
 import contextvars
 import functools
+import inspect
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ class Node:
     data: Any = None
     name: str | None = None
     domain_bits: float | None = None
+    state_keys: tuple[str, ...] | None = None
 
 
 _PURE_CSE_OPS = frozenset({
@@ -48,13 +50,32 @@ class GraphConstraintSpec:
     require_nids: tuple[int, ...] = ()
 
 
+@dataclass(frozen=True)
+class ScanSpec:
+    """Stationary finite-state transition operator emitted by `scan()` / `until()`."""
+
+    body_prog: "TracedProgram"
+    input_nids: tuple[int, ...]
+    steps: int
+    state_struct: Any
+    stop_prog: "TracedProgram | None" = None
+    step_prior_denom: Any = 1
+    step_choice_paths: int = 1
+    mark_names: tuple[str, ...] = ()
+
+
+class _OuterBuilderMixError(ValueError):
+    """Raised when an Expr from another ProgramBuilder is referenced."""
+
+
 class ProgramBuilder:
-    """Active tracing context that records `choose`, `decide`, `require`, `weight`, `observe`."""
+    """Active tracing context that records `choose`, `decide`, `require`, `weight`, `mark`, `observe`."""
 
     def __init__(self) -> None:
         self.nodes: list[Node] = []
         self.requires: list[int] = []
         self.weights: list[int] = []
+        self.marks: list[tuple[str, int]] = []
         self.observations: list[int] = []
         self.outputs: list[int] = []
         self.graph_constraints: list[GraphConstraintSpec] = []
@@ -69,9 +90,10 @@ class ProgramBuilder:
         data: Any = None,
         name: str | None = None,
         domain_bits: float | None = None,
+        state_keys: tuple[str, ...] | None = None,
     ) -> "Expr":
         args_t = tuple(args)
-        if op in _PURE_CSE_OPS and data is None and name is None and domain_bits is None:
+        if op in _PURE_CSE_OPS and data is None and name is None and domain_bits is None and state_keys is None:
             key = (op, args_t)
             cached = self._op_cache.get(key)
             if cached is not None:
@@ -81,13 +103,23 @@ class ProgramBuilder:
             self._op_cache[key] = nid
             return Expr(self, nid)
         nid = len(self.nodes)
-        self.nodes.append(Node(nid=nid, op=op, args=args_t, data=data, name=name, domain_bits=domain_bits))
+        self.nodes.append(
+            Node(
+                nid=nid,
+                op=op,
+                args=args_t,
+                data=data,
+                name=name,
+                domain_bits=domain_bits,
+                state_keys=state_keys,
+            )
+        )
         return Expr(self, nid)
 
     def const(self, value: Any) -> "Expr":
         if isinstance(value, Expr):
             if value._builder is not self:
-                raise ValueError("Cannot mix Expr objects from different twofoil programs")
+                raise _OuterBuilderMixError("Cannot mix Expr objects from different twofoil programs")
             return value
         key = (type(value), value)
         try:
@@ -127,6 +159,16 @@ class ProgramBuilder:
             we = self.add_node("WHERE", (guard, we.nid, one.nid))
         self.weights.append(we.nid)
 
+    def add_mark(self, name: str, val: Any = 1) -> None:
+        if not isinstance(name, str) or not name:
+            raise ValueError("mark() name must be a non-empty string")
+        me = self.const(val)
+        guard = self._current_guard()
+        if guard is not None:
+            zero = self.const(0)
+            me = self.add_node("WHERE", (guard, me.nid, zero.nid))
+        self.marks.append((name, me.nid))
+
     def add_observe(self, val: Any) -> "Expr":
         e = self.const(val)
         self.observations.append(e.nid)
@@ -143,6 +185,7 @@ class ProgramBuilder:
         builder.nodes = list(prog.nodes)
         builder.requires = list(prog.requires)
         builder.weights = list(prog.weights)
+        builder.marks = list(prog.marks)
         builder.observations = list(prog.observations)
         builder.graph_constraints = list(prog.graph_constraints)
         for node in prog.nodes:
@@ -181,7 +224,7 @@ def _require_builder() -> ProgramBuilder:
 def _ensure_expr(builder: ProgramBuilder, value: Any) -> "Expr":
     if isinstance(value, Expr):
         if value._builder is not builder:
-            raise ValueError("Cannot mix Expr objects from different twofoil programs")
+            raise _OuterBuilderMixError("Cannot mix Expr objects from different twofoil programs")
         return value
     return builder.const(value)
 
@@ -469,9 +512,26 @@ def iid(n: int, fn: Callable[[], Any], *, name: str | None = None) -> list[Any]:
                     data=nd.data,
                     name=f"{name}_{i}",
                     domain_bits=nd.domain_bits,
+                    state_keys=nd.state_keys,
                 )
         out.append(val)
     return out
+
+
+def _pack_state_value(builder: ProgramBuilder, value: Any) -> Expr:
+    if isinstance(value, Expr):
+        return _ensure_expr(builder, value)
+    if isinstance(value, (tuple, list)):
+        if _contains_expr(value):
+            nids = tuple(_pack_state_value(builder, v).nid for v in value)
+            return builder.add_node("TUPLE", nids)
+        return builder.const(tuple(value))
+    if isinstance(value, dict):
+        if _contains_expr(value):
+            nids = tuple(_pack_state_value(builder, v).nid for v in value.values())
+            return builder.add_node("TUPLE", nids)
+        return builder.const(tuple(value.items()))
+    return builder.const(value)
 
 
 def decide(
@@ -479,15 +539,35 @@ def decide(
     *,
     mode: str = "max",
     name: str | None = None,
+    state: Mapping[str, Any] | None = None,
 ) -> Expr:
-    """Decision variable optimized by `best()` (`mode='max'` or `mode='min'`)."""
+    """Decision variable optimized by `best()` (`mode='max'` or `mode='min'`).
+
+    Optionally pass `state={...}` mapping string state-variable names to symbolic
+    `Expr`s or concrete values so `result.policy.action(name, **state)` and
+    `result.policy.table(name)` are keyed by human-readable state names.
+    """
     b = _require_builder()
     if mode not in ("max", "min"):
         raise ValueError("decide() mode must be 'max' or 'min'")
     dom = tuple(domain)
     if not dom:
         raise ValueError("decide() requires a non-empty domain")
-    return b.add_node("DECIDE", (), data=(dom, mode), name=name)
+    state_nids: tuple[int, ...] = ()
+    state_keys: tuple[str, ...] | None = None
+    if state is not None:
+        if not isinstance(state, Mapping):
+            raise TypeError("decide() state must be a mapping from str names to values")
+        keys: list[str] = []
+        nids: list[int] = []
+        for k, v in state.items():
+            if not isinstance(k, str) or not k:
+                raise TypeError("decide() state keys must be non-empty strings")
+            keys.append(k)
+            nids.append(_pack_state_value(b, v).nid)
+        state_keys = tuple(keys)
+        state_nids = tuple(nids)
+    return b.add_node("DECIDE", state_nids, data=(dom, mode), name=name, state_keys=state_keys)
 
 
 def require(cond: Any) -> None:
@@ -500,6 +580,20 @@ def weight(val: Any) -> None:
     """Multiply the active path weight by `val` (number, formal `symbol`, or `Expr`)."""
     b = _require_builder()
     b.add_weight(val)
+
+
+def mark(name: str, expr: Any = 1) -> None:
+    """Record a query-independent additive statistic `name += expr`.
+
+    Ignored by `count()` and `prob()` (zero frontier overhead), lowered to
+    `PolySemiring` for `gf()`, and lowered directly to `DualSemiring` /
+    `BivariateDualSemiring` for single-pass `moments()`, `mean()`, `variance()`,
+    and `covariance()` without materializing the full output distribution.
+
+    Respects `with when(cond):` guards (adds `expr` when `cond` holds, else `0`).
+    """
+    b = _require_builder()
+    b.add_mark(name, expr)
 
 
 def symbol(name: str) -> Expr:
@@ -708,7 +802,7 @@ def _find_builder(*values: Any) -> ProgramBuilder | None:
             if builder is None:
                 builder = v._builder
             elif v._builder is not builder:
-                raise ValueError("Cannot mix Expr objects from different twofoil programs")
+                raise _OuterBuilderMixError("Cannot mix Expr objects from different twofoil programs")
     return builder
 
 
@@ -1003,6 +1097,385 @@ def pack(*args: Any) -> Expr:
     return b.add_node("TUPLE", expr_args)
 
 
+_MAX_UNROLL_STEPS = 10_000
+
+
+def _step_arity(fn: Callable[..., Any]) -> int:
+    """Return 2 if `fn` requires two positional arguments `(state, t)`, else 1."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return 1
+    req_pos = 0
+    for param in sig.parameters.values():
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            if param.default is inspect.Parameter.empty:
+                req_pos += 1
+    return 2 if req_pos >= 2 else 1
+
+
+def _extract_state(builder: ProgramBuilder, obj: Any) -> tuple[int, Any]:
+    """Like `_extract_output`, always producing a non-None root nid (wrapping `None` as CONST)."""
+    if obj is None:
+        c = builder.const(None)
+        return c.nid, ("EXPR", c.nid)
+    nid, struct = _extract_output(builder, obj)
+    assert nid is not None
+    return nid, struct
+
+
+def _state_shape(struct: Any) -> Any:
+    """Strip node IDs from an output structure template to compare container shapes."""
+    if struct is None:
+        return None
+    tag, payload = struct
+    if tag == "EXPR":
+        return "EXPR"
+    if tag in ("TUPLE", "LIST"):
+        return (tag, tuple(_state_shape(s) for s in payload))
+    if tag == "DICT":
+        keys, val_structs = payload
+        return ("DICT", keys, tuple(_state_shape(s) for s in val_structs))
+    raise ValueError(f"Unknown state structure tag: {tag!r}")
+
+
+def _make_input_template(builder: ProgramBuilder, struct: Any) -> tuple[Any, tuple[int, ...]]:
+    """Create `INPUT` placeholder nodes matching `struct` and return `(python_obj, input_nids)`."""
+    nids: list[int] = []
+
+    def _build(st: Any) -> Any:
+        tag, payload = st
+        if tag == "EXPR":
+            expr = builder.add_node("INPUT", (), name=f"state_{len(nids)}")
+            nids.append(expr.nid)
+            return expr
+        if tag == "TUPLE":
+            return tuple(_build(s) for s in payload)
+        if tag == "LIST":
+            return [_build(s) for s in payload]
+        if tag == "DICT":
+            keys, val_structs = payload
+            return {k: _build(s) for k, s in zip(keys, val_structs)}
+        raise ValueError(f"Unknown state structure tag: {tag!r}")
+
+    obj = _build(struct)
+    return obj, tuple(nids)
+
+
+def _unpack_scan_output(builder: ProgramBuilder, root_expr: Expr, struct: Any) -> Any:
+    """Unpack a `SCAN` node back into the Python scalar/tuple/list/dict state structure."""
+    tag, payload = struct
+    if tag == "EXPR":
+        return root_expr
+    if tag == "TUPLE":
+        return tuple(
+            _unpack_scan_output(builder, builder.add_node("GETITEM", (root_expr.nid,), data=i), s)
+            for i, s in enumerate(payload)
+        )
+    if tag == "LIST":
+        return [
+            _unpack_scan_output(builder, builder.add_node("GETITEM", (root_expr.nid,), data=i), s)
+            for i, s in enumerate(payload)
+        ]
+    if tag == "DICT":
+        keys, val_structs = payload
+        return {
+            k: _unpack_scan_output(builder, builder.add_node("GETITEM", (root_expr.nid,), data=i), s)
+            for i, (k, s) in enumerate(zip(keys, val_structs))
+        }
+    raise ValueError(f"Unknown state structure tag: {tag!r}")
+
+
+def _where_struct(cond: Any, if_true: Any, if_false: Any) -> Any:
+    """Elementwise symbolic `where(cond, if_true, if_false)` over structured states."""
+    if not isinstance(cond, Expr):
+        return if_true if cond else if_false
+    if isinstance(if_true, tuple) and isinstance(if_false, tuple) and len(if_true) == len(if_false):
+        return tuple(_where_struct(cond, a, b) for a, b in zip(if_true, if_false))
+    if isinstance(if_true, list) and isinstance(if_false, list) and len(if_true) == len(if_false):
+        return [_where_struct(cond, a, b) for a, b in zip(if_true, if_false)]
+    if (
+        isinstance(if_true, dict)
+        and isinstance(if_false, dict)
+        and if_true.keys() == if_false.keys()
+    ):
+        return {k: _where_struct(cond, if_true[k], if_false[k]) for k in if_true}
+    return _where_or_concrete(cond, if_true, if_false)
+
+
+def _compute_body_prior_and_paths(body_prog: "TracedProgram") -> tuple[Any, int, tuple[str, ...]]:
+    prior_denom: Any = 1
+    choice_paths = 1
+    mark_set: list[str] = []
+    seen_marks: set[str] = set()
+    for m_name, _ in body_prog.marks:
+        if m_name not in seen_marks:
+            seen_marks.add(m_name)
+            mark_set.append(m_name)
+    for nd in body_prog.nodes:
+        if nd.op == "CHOOSE":
+            dom, wts = nd.data
+            choice_paths *= len(dom)
+            if wts is None:
+                prior_denom = prior_denom * len(dom)
+            else:
+                acc = wts[0]
+                if isinstance(acc, float):
+                    acc = Fraction(str(acc))
+                for w in wts[1:]:
+                    acc = acc + (Fraction(str(w)) if isinstance(w, float) else w)
+                prior_denom = prior_denom * acc
+        elif nd.op == "SCAN":
+            sub: ScanSpec = nd.data
+            for m_name in sub.mark_names:
+                if m_name not in seen_marks:
+                    seen_marks.add(m_name)
+                    mark_set.append(m_name)
+            if sub.steps == 0:
+                continue
+            if sub.step_choice_paths > 1:
+                if sub.steps <= 64:
+                    choice_paths *= sub.step_choice_paths ** sub.steps
+                else:
+                    choice_paths = max(choice_paths, 10**18)
+            if sub.step_prior_denom != 1:
+                if sub.steps <= 256:
+                    prior_denom = prior_denom * (sub.step_prior_denom ** sub.steps)
+                else:
+                    # Nested huge-step scan with non-unit prior cannot be folded into a single int exponent here
+                    return None, choice_paths, tuple(mark_set)
+    return prior_denom, choice_paths, tuple(mark_set)
+
+
+def _probe_stationary_scan(
+    step: Callable[..., Any],
+    init_struct: Any,
+    steps: int,
+    *,
+    stop: Callable[[Any], Any] | None = None,
+) -> tuple[ScanSpec | None, str | None]:
+    """Attempt to trace `step` (and optional `stop`) once as a stationary transition operator."""
+    init_shape = _state_shape(init_struct)
+
+    stop_prog: TracedProgram | None = None
+    if stop is not None:
+        stop_builder = ProgramBuilder()
+        stop_in, stop_in_nids = _make_input_template(stop_builder, init_struct)
+        token = _ACTIVE_BUILDER.set(stop_builder)
+        try:
+            stop_ret = stop(stop_in)
+        except _OuterBuilderMixError:
+            return None, "stop predicate captures outer symbolic Expr"
+        finally:
+            _ACTIVE_BUILDER.reset(token)
+        if (
+            stop_builder.requires
+            or stop_builder.weights
+            or stop_builder.marks
+            or stop_builder.observations
+            or _builtins.any(n.op in ("CHOOSE", "DECIDE", "SCAN") for n in stop_builder.nodes)
+        ):
+            return None, "stop predicate must be pure (no choose/decide/require/weight/mark)"
+        stop_out_nid, stop_out_struct = _extract_state(stop_builder, stop_ret)
+        if stop_out_struct[0] != "EXPR":
+            return None, "stop predicate must return a scalar boolean expression"
+        stop_prog = TracedProgram(
+            nodes=tuple(stop_builder.nodes),
+            requires=(),
+            weights=(),
+            observations=(),
+            output_nid=stop_out_nid,
+            output_structure=stop_out_struct,
+            name=getattr(stop, "__name__", "<stop>"),
+        )
+        assert stop_in_nids is not None
+
+    body_builder = ProgramBuilder()
+    body_in, input_nids = _make_input_template(body_builder, init_struct)
+    token = _ACTIVE_BUILDER.set(body_builder)
+    try:
+        next_state = step(body_in)
+    except _OuterBuilderMixError:
+        return None, "step function captures outer symbolic Expr"
+    finally:
+        _ACTIVE_BUILDER.reset(token)
+
+    if _builtins.any(n.op == "DECIDE" for n in body_builder.nodes):
+        return None, "step function contains decide()"
+    if body_builder.observations or body_builder.graph_constraints:
+        return None, "step function contains observe() or graph constraints"
+
+    next_nid, next_struct = _extract_state(body_builder, next_state)
+    if _state_shape(next_struct) != init_shape:
+        return None, "step function changes state container structure"
+
+    body_prog = TracedProgram(
+        nodes=tuple(body_builder.nodes),
+        requires=tuple(body_builder.requires),
+        weights=tuple(body_builder.weights),
+        observations=(),
+        output_nid=next_nid,
+        output_structure=next_struct,
+        name=getattr(step, "__name__", "<scan_step>"),
+        marks=tuple(body_builder.marks),
+    )
+    prior_denom, choice_paths, mark_names = _compute_body_prior_and_paths(body_prog)
+    if prior_denom is None:
+        return None, "nested huge-step scan with non-unit prior cannot be collapsed"
+
+    spec = ScanSpec(
+        body_prog=body_prog,
+        input_nids=input_nids,
+        steps=steps,
+        state_struct=init_struct,
+        stop_prog=stop_prog,
+        step_prior_denom=prior_denom,
+        step_choice_paths=choice_paths,
+        mark_names=mark_names,
+    )
+    return spec, None
+
+
+def fold(fn: Callable[[Any, Any], Any], initial: Any, xs: Iterable[Any]) -> Any:
+    """Left fold `state = fn(state, x)` across every item `x` in `xs`."""
+    state = initial
+    for x in xs:
+        state = fn(state, x)
+    return state
+
+
+def scan(
+    step: Callable[..., Any],
+    initial: Any,
+    steps: int,
+    *,
+    domain_bits: float | None = None,
+    domain_size: int | None = None,
+    unroll: bool = False,
+) -> Any:
+    """Evolve `state` for `steps` iterations via `step(state)` (or `step(state, t)`).
+
+    Stationary 1-argument `step(state)` operators are compiled into a compact `SCAN`
+    IR node executed via exact transfer-matrix exponentiation (`M^n` repeated squaring),
+    supporting horizons like `steps=10**9` without unrolling Python loops. Non-stationary
+    steps (`step(state, t)`), steps capturing outer `Expr`s, `when()`-guarded scans, or
+    steps using `decide()` automatically fall back to unrolling (up to 10,000 steps).
+    """
+    if type(steps) is not int or steps < 0:
+        raise ValueError("scan() steps must be a nonnegative integer")
+    bits_val = _validate_domain_hint(domain_bits, domain_size)
+    b = _require_builder()
+    if steps == 0:
+        return initial
+
+    arity = _step_arity(step)
+    reason: str | None = None
+    if unroll:
+        reason = "unroll=True"
+    elif arity == 2:
+        reason = "time-varying step(state, t)"
+    elif b._cond_stack:
+        reason = "called inside when(...) guard"
+    else:
+        init_nid, init_struct = _extract_state(b, initial)
+        spec, reason = _probe_stationary_scan(step, init_struct, steps)
+        if spec is not None:
+            scan_expr = b.add_node(
+                "SCAN",
+                (init_nid,),
+                data=spec,
+                name=getattr(step, "__name__", None),
+                domain_bits=bits_val,
+            )
+            return _unpack_scan_output(b, scan_expr, init_struct)
+
+    if steps > _MAX_UNROLL_STEPS:
+        raise ValueError(
+            f"scan() cannot compile to a stationary transfer matrix ({reason}) "
+            f"and steps={steps:,} exceeds the unroll limit ({_MAX_UNROLL_STEPS:,})."
+        )
+    state = initial
+    for t in range(steps):
+        state = step(state, t) if arity == 2 else step(state)
+    return state
+
+
+def until(
+    step: Callable[..., Any],
+    initial: Any,
+    stop: Callable[[Any], Any],
+    max_steps: int,
+    *,
+    require_stop: bool = False,
+    domain_bits: float | None = None,
+    domain_size: int | None = None,
+    unroll: bool = False,
+) -> Any:
+    """Evolve `state` via `step` up to `max_steps`, absorbing once `stop(state)` holds.
+
+    Once `stop(state)` becomes truthy, the state stays frozen with absorbing probability 1
+    (and `step` does not apply further `require`/`weight`/`mark` effects on stopped states).
+    Stationary `(step, stop)` pairs compile into exact transfer-matrix exponentiation (`M^n`).
+    Set `require_stop=True` to additionally prune paths that have not stopped by `max_steps`.
+    """
+    if type(max_steps) is not int or max_steps < 0:
+        raise ValueError("until() max_steps must be a nonnegative integer")
+    bits_val = _validate_domain_hint(domain_bits, domain_size)
+    b = _require_builder()
+    if max_steps == 0:
+        if require_stop:
+            require(stop(initial))
+        return initial
+
+    arity = _step_arity(step)
+    reason: str | None = None
+    final_state: Any = _UNSET
+    if unroll:
+        reason = "unroll=True"
+    elif arity == 2:
+        reason = "time-varying step(state, t)"
+    elif b._cond_stack:
+        reason = "called inside when(...) guard"
+    else:
+        init_nid, init_struct = _extract_state(b, initial)
+        spec, reason = _probe_stationary_scan(step, init_struct, max_steps, stop=stop)
+        if spec is not None:
+            scan_expr = b.add_node(
+                "SCAN",
+                (init_nid,),
+                data=spec,
+                name=getattr(step, "__name__", None),
+                domain_bits=bits_val,
+            )
+            final_state = _unpack_scan_output(b, scan_expr, init_struct)
+
+    if final_state is _UNSET:
+        if max_steps > _MAX_UNROLL_STEPS:
+            raise ValueError(
+                f"until() cannot compile to a stationary transfer matrix ({reason}) "
+                f"and max_steps={max_steps:,} exceeds the unroll limit ({_MAX_UNROLL_STEPS:,})."
+            )
+        state = initial
+        for t in range(max_steps):
+            done = stop(state)
+            if not isinstance(done, Expr):
+                if done:
+                    break
+                state = step(state, t) if arity == 2 else step(state)
+            else:
+                with when(~done):
+                    nxt = step(state, t) if arity == 2 else step(state)
+                state = _where_struct(done, state, nxt)
+        final_state = state
+
+    if require_stop:
+        require(stop(final_state))
+    return final_state
+
+
 @dataclass(frozen=True)
 class TracedProgram:
     """Immutable traced SSA program ready for ATG compilation."""
@@ -1015,6 +1488,7 @@ class TracedProgram:
     output_structure: Any  # preserves nested tuple/list structure of return value
     name: str = "<program>"
     graph_constraints: tuple[GraphConstraintSpec, ...] = ()
+    marks: tuple[tuple[str, int], ...] = ()
 
 
 def _extract_output(builder: ProgramBuilder, obj: Any) -> tuple[int | None, Any]:
@@ -1088,4 +1562,5 @@ def trace(fn: Callable[[], Any] | TracedProgram) -> TracedProgram:
         output_structure=out_struct,
         name=getattr(fn, "__name__", "<program>"),
         graph_constraints=tuple(builder.graph_constraints),
+        marks=tuple(builder.marks),
     )

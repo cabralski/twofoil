@@ -114,6 +114,8 @@ class CompiledPlan:
     planning_time_s: float = 0.0
     selected_planner: str = "trace"
     candidate_plans: tuple[PlannerCandidate, ...] = ()
+    has_scans: bool = False
+    input_nids: tuple[int, ...] = ()
 
     def peak_bottleneck_nids(self, limit: int | None = None) -> tuple[int, ...]:
         """Return node IDs live at the first peak frontier step."""
@@ -121,7 +123,7 @@ class CompiledPlan:
             return ()
         live: tuple[int, ...] = ()
         for step in self.steps:
-            writes = step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "OP")
+            writes = step.kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "SCAN", "OP")
             cand = step.live_in + ((step.nid,) if writes and step.nid not in step.in_index else ())
             if len(cand) == self.peak_live_vars:
                 live = cand
@@ -213,6 +215,11 @@ class CompiledPlan:
             total_c = sum(len(f.choice_nids) for f in self.ntt_folds)
             lines.append(
                 f"  NTT/WHT collapsed sub-DAGs: {len(self.ntt_folds)} fold(s) covering {total_c} choices"
+            )
+        if self.has_scans:
+            scan_steps = [s.node.data.steps for s in self.steps if s.kind == "SCAN"]
+            lines.append(
+                f"  transfer-matrix SCAN operators: {len(scan_steps)} (horizons={scan_steps})"
             )
         return "\n".join(lines)
 
@@ -1122,7 +1129,9 @@ def compile_program(
     use_geometric_planner: bool = True,
     keep_assignments: bool = False,
     extra_protected_roots: Sequence[int] = (),
+    extra_roots: Sequence[int] = (),
     planner: str = "auto",
+    input_nids: Sequence[int] = (),
 ) -> CompiledPlan:
     """Compile a `TracedProgram` into a liveness-scheduled frontier-DP `CompiledPlan`."""
     if planner not in VALID_PLANNERS:
@@ -1137,8 +1146,10 @@ def compile_program(
     else:
         effective_planner = planner
 
+    input_nids_t = tuple(input_nids)
+    has_any_scans = any(n.op == "SCAN" for n in prog.nodes)
     t_plan_start = time.perf_counter()
-    if use_abelian_pass:
+    if use_abelian_pass and not input_nids_t and not has_any_scans:
         nodes, requires, eliminated_abelian = _apply_abelian_coset_pass(prog)
     else:
         nodes = list(prog.nodes)
@@ -1159,13 +1170,15 @@ def compile_program(
     has_any_decisions = any(n.op == "DECIDE" for n in nodes)
     ntt_folds: tuple[NttSubdagFold, ...] = ()
     absorbed_choices: set[int] = set()
-    if not keep_assignments and not has_any_decisions:
+    extra_roots_t = tuple(dict.fromkeys(extra_roots))
+    all_protected = tuple(dict.fromkeys((*extra_protected_roots, *extra_roots_t)))
+    if not keep_assignments and not has_any_decisions and not input_nids_t and not has_any_scans:
         nodes, requires, weights, ntt_folds, absorbed_choices = _collapse_ntt_subdags(
             nodes,
             requires,
             weights,
             output_nid=prog.output_nid if keep_output else None,
-            extra_protected_roots=extra_protected_roots,
+            extra_protected_roots=all_protected,
         )
 
     eff_output_nid = prog.output_nid
@@ -1177,15 +1190,21 @@ def compile_program(
         roots.add(eff_output_nid)
     roots.update(
         n.nid for n in nodes
-        if (n.op in ("CHOOSE", "DECIDE") and n.nid not in absorbed_choices) or n.op == "NTT_FOLD"
+        if (n.op in ("CHOOSE", "DECIDE") and n.nid not in absorbed_choices)
+        or n.op in ("NTT_FOLD", "SCAN")
     )
+    if input_nids_t:
+        roots.update(input_nids_t)
     if keep_assignments:
         roots.update(eliminated_abelian)
+    if extra_roots_t:
+        roots.update(extra_roots_t)
     ordered = dependency_order(nodes, sorted(roots))
     needed = {node.nid for node in ordered}
 
     max_paths = 1
     has_decisions = False
+    has_scans = False
     branch_nodes: list[int] = []
     for u in sorted(needed):
         op = nodes[u].op
@@ -1201,19 +1220,36 @@ def compile_program(
         elif op == "NTT_FOLD":
             max_paths *= max(1, nodes[u].data.out_span)
             branch_nodes.append(u)
+        elif op == "SCAN":
+            has_scans = True
+            spec = nodes[u].data
+            if spec.step_choice_paths > 1:
+                if spec.steps <= 64:
+                    max_paths *= spec.step_choice_paths ** spec.steps
+                else:
+                    max_paths = max(max_paths, 10**18)
 
     node_bits = _estimate_all_node_bits(nodes, ordered)
 
     out_keep = eff_output_nid if (keep_output and eff_output_nid in needed) else None
-    protected_nids: set[int] = set(eliminated_abelian)
+    protected_nids: set[int] = set(eliminated_abelian) | set(extra_roots_t) | set(input_nids_t)
     if out_keep is not None:
         protected_nids.add(out_keep)
+    must_extra = frozenset(u for u in extra_roots_t if u in needed)
 
     # 2. Fast variable ordering (trace vs greedy frontier vs min-fill) + eager scheduling
     orig_order = tuple(branch_nodes)
     orig_priority = {u: i for i, u in enumerate(orig_order)}
     best_schedule = _build_eager_schedule(
-        nodes, needed, requires, weights, orig_priority, node_bits=node_bits, output_nid=out_keep
+        nodes,
+        needed,
+        requires,
+        weights,
+        orig_priority,
+        node_bits=node_bits,
+        output_nid=out_keep,
+        must_nids=must_extra,
+        input_nids=input_nids_t,
     )
     best_schedule, best_nodes, best_bits = _rematerialize_cheap_ops(
         best_schedule, nodes, node_bits, out_keep, protected_nids
@@ -1221,9 +1257,9 @@ def compile_program(
     selected_planner = "trace"
     evaluated_candidates: list[tuple[str, float, float, float, int, int]] = []
 
-    if not has_decisions and effective_planner != "trace" and len(branch_nodes) >= 2:
+    if not has_decisions and not has_scans and effective_planner != "trace" and len(branch_nodes) >= 2:
         hyperedges = _build_dag_hypergraph(
-            nodes, ordered, needed, requires, weights, node_bits
+            nodes, ordered, needed, requires, weights, node_bits, extra_roots=extra_roots_t
         )
         branch_bits = {u: node_bits.get(u, 1.0) for u in branch_nodes}
         base_orders: list[tuple[str, tuple[int, ...]]] = []
@@ -1280,7 +1316,14 @@ def compile_program(
         for cand_name, cand_order in candidate_orders:
             prio = {u: i for i, u in enumerate(cand_order)}
             cand_sched = _build_eager_schedule(
-                nodes, needed, requires, weights, prio, node_bits=node_bits, output_nid=out_keep
+                nodes,
+                needed,
+                requires,
+                weights,
+                prio,
+                node_bits=node_bits,
+                output_nid=out_keep,
+                must_nids=must_extra,
             )
             cand_sched, cand_nodes, cand_bits = _rematerialize_cheap_ops(
                 cand_sched, nodes, node_bits, out_keep, protected_nids
@@ -1318,7 +1361,7 @@ def compile_program(
 
     # 3. Exact Liveness Analysis + Bypass-Wire Detection
     steps, peak_live, peak_bits, total_work_bits, total_bit_rent, bypass_wires = _compute_liveness_and_bypass(
-        schedule, nodes, out_keep, node_bits=node_bits
+        schedule, nodes, out_keep, node_bits=node_bits, input_nids=input_nids_t
     )
     unconstrained_bits = _compute_unconstrained_cut_bits(steps, nodes, bypass_wires)
 
@@ -1373,6 +1416,8 @@ def compile_program(
         planning_time_s=planning_time_s,
         selected_planner=selected_planner,
         candidate_plans=candidate_plans,
+        has_scans=has_scans,
+        input_nids=input_nids_t,
     )
 
 
@@ -1383,6 +1428,8 @@ def _build_dag_hypergraph(
     requires: Sequence[int],
     weights: Sequence[int],
     node_bits: dict[int, float],
+    *,
+    extra_roots: Sequence[int] = (),
 ) -> list[tuple[tuple[int, ...], float]]:
     """Build an O(|V| + |E|) bit-weighted hypergraph over branch nodes from the full DAG.
 
@@ -1458,7 +1505,7 @@ def _build_dag_hypergraph(
                     op_w = max(0.5, min(node_bits.get(u, 1.0), sum(node_bits.get(v, 1.0) for v in merged)))
                     _add_edge(merged, 0.5 * op_w)
 
-    for root_list in (requires, weights):
+    for root_list in (requires, weights, extra_roots):
         for r in root_list:
             if r not in needed:
                 continue
@@ -1482,6 +1529,8 @@ def _build_eager_schedule(
     *,
     node_bits: dict[int, float] | None = None,
     output_nid: int | None = None,
+    must_nids: frozenset[int] = frozenset(),
+    input_nids: Sequence[int] = (),
 ) -> list[tuple[str, int]]:
     """Build a valid topological schedule with eager pruning and demand-driven derived ops.
 
@@ -1522,15 +1571,21 @@ def _build_eager_schedule(
         if w in needed:
             wt_by_nid[w] = wt_by_nid.get(w, 0) + 1
 
+    input_set = set(input_nids)
     const_nodes: list[int] = []
     ready_branch: list[int] = []
     init_det: list[int] = []
     for u in sorted(needed):
+        if u in input_set:
+            continue
         op = nodes[u].op
         if op == "CONST":
             const_nodes.append(u)
         elif op in ("CHOOSE", "DECIDE", "NTT_FOLD"):
             ready_branch.append(u)
+        elif op == "SCAN":
+            if comp_indeg[u] == 0:
+                ready_branch.append(u)
         elif sched_indeg[u] == 0:
             init_det.append(u)
 
@@ -1545,7 +1600,7 @@ def _build_eager_schedule(
     comp_child_count: dict[int, int] = {u: 0 for u in needed}
 
     def _is_must(u: int) -> bool:
-        return nodes[u].op == "PRIOR" or u in req_by_nid or u in wt_by_nid
+        return nodes[u].op == "PRIOR" or u in req_by_nid or u in wt_by_nid or u in must_nids
 
     def _mark_computable_from(roots_list: Sequence[int]) -> None:
         queue = deque(roots_list)
@@ -1554,7 +1609,7 @@ def _build_eager_schedule(
             if u in computable:
                 continue
             computable.add(u)
-            if u not in scheduled and nodes[u].op not in ("CONST", "CHOOSE", "DECIDE", "NTT_FOLD"):
+            if u not in scheduled and nodes[u].op not in ("CONST", "CHOOSE", "DECIDE", "NTT_FOLD", "SCAN", "INPUT"):
                 comp_unsched.add(u)
                 dirty_opt.add(u)
                 for a in unique_deps[u]:
@@ -1564,8 +1619,14 @@ def _build_eager_schedule(
                     must_targets.add(u)
             for ch in children[u]:
                 comp_indeg[ch] -= 1
-                if comp_indeg[ch] == 0 and nodes[ch].op not in ("CHOOSE", "DECIDE", "NTT_FOLD"):
-                    queue.append(ch)
+                if comp_indeg[ch] == 0:
+                    ch_op = nodes[ch].op
+                    if ch_op == "SCAN":
+                        if ch not in scheduled and ch not in ready_branch:
+                            ready_branch.append(ch)
+                            ready_branch.sort(key=lambda x: (branch_priority.get(x, x), x), reverse=True)
+                    elif ch_op not in ("CHOOSE", "DECIDE", "NTT_FOLD", "INPUT"):
+                        queue.append(ch)
 
     def _emit_node(u: int) -> None:
         scheduled.add(u)
@@ -1587,6 +1648,8 @@ def _build_eager_schedule(
             schedule.append(("DECIDE", u))
         elif op == "NTT_FOLD":
             schedule.append(("NTT_FOLD", u))
+        elif op == "SCAN":
+            schedule.append(("SCAN", u))
         else:
             schedule.append(("OP", u))
         for _ in range(req_by_nid.get(u, 0)):
@@ -1646,6 +1709,14 @@ def _build_eager_schedule(
                 if a not in scheduled and a not in cone:
                     stack.append(a)
         return cone
+
+    # 0. Pre-scheduled INPUT nodes live on the initial frontier.
+    for u in input_nids:
+        if u in needed:
+            scheduled.add(u)
+            for ch in children[u]:
+                sched_indeg[ch] -= 1
+            _mark_computable_from((u,))
 
     # 1. Always emit all CONST nodes first (preserves repeated_blocks compatibility).
     for c in const_nodes:
@@ -1725,7 +1796,12 @@ def _build_eager_schedule(
     # 2. Main loop: drain must/compressing ops, then emit next branch.
     while ready_branch:
         _drain_ready()
-        _emit_node(ready_branch.pop())
+        nxt_branch = ready_branch.pop()
+        if unique_deps[nxt_branch]:
+            cone = _collect_unscheduled_cone(unique_deps[nxt_branch])
+            if cone:
+                _emit_subset_topo(cone)
+        _emit_node(nxt_branch)
 
     # 3. Flush all remaining deterministic ops (including output_nid and its cone).
     _drain_ready()
@@ -1770,7 +1846,7 @@ def _rematerialize_cheap_ops(
         write_t: dict[int, int] = {}
         reads_of: dict[int, list[int]] = {}
         for t, (kind, nid) in enumerate(cur_sched):
-            if kind in ("CHOOSE", "DECIDE", "NTT_FOLD"):
+            if kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "SCAN"):
                 ep += 1
             epoch[t] = ep
             w = _step_writes(kind, nid)
@@ -1882,7 +1958,7 @@ def _rematerialize_cheap_ops(
                     rk, rn = rewritten_sched[rt]
                     if rk in ("REQUIRE", "WEIGHT") and rn == u:
                         rewritten_sched[rt] = (rk, target_nid)
-                    elif rk == "OP":
+                    elif rk in ("OP", "DECIDE", "SCAN"):
                         cnode = active_nodes[rn]
                         new_args = tuple(target_nid if x == u else x for x in cnode.args)
                         if new_args != cnode.args:
@@ -1893,6 +1969,7 @@ def _rematerialize_cheap_ops(
                                 cnode.data,
                                 cnode.name,
                                 cnode.domain_bits,
+                                cnode.state_keys,
                             )
 
             reuse_u_used = False
@@ -1939,7 +2016,7 @@ def _rematerialize_cheap_ops(
 def _step_reads(kind: str, nid: int, nodes: Sequence[Node]) -> tuple[int, ...]:
     if kind in ("REQUIRE", "WEIGHT"):
         return (nid,)
-    if kind in ("CONST", "CHOOSE", "DECIDE", "NTT_FOLD"):
+    if kind in ("CONST", "CHOOSE", "NTT_FOLD", "INPUT"):
         return ()
     return nodes[nid].args
 
@@ -2083,6 +2160,18 @@ def _estimate_all_node_bits(
                 int_range[u] = (fold.const_offset, fold.const_offset + max(1, fold.out_span) - 1)
             elif fold.const_offset == 0:
                 int_range[u] = (0, max(1, fold.out_span) - 1)
+            continue
+
+        if op == "SCAN":
+            bits[u] = node.domain_bits if node.domain_bits is not None else max(4.0, bits.get(args[0], 4.0))
+            continue
+
+        if op == "INPUT":
+            bits[u] = node.domain_bits if node.domain_bits is not None else 4.0
+            continue
+
+        if op == "GETITEM":
+            bits[u] = node.domain_bits if node.domain_bits is not None else max(2.0, bits.get(args[0], 4.0))
             continue
 
         in_bits = sum(bits.get(a, 0.0) for a in args)
@@ -2232,6 +2321,7 @@ def _compute_liveness_and_bypass(
     output_nid: int | None,
     *,
     node_bits: dict[int, float] | None = None,
+    input_nids: Sequence[int] = (),
 ) -> tuple[list[Step], int, float, float, float, list[BypassWire]]:
     """Compute exact per-step live sets, work-aware cost metrics, and Section 17 bypass wires."""
     if node_bits is None:
@@ -2242,6 +2332,9 @@ def _compute_liveness_and_bypass(
     last_use: dict[int, int] = {}
     read_steps: dict[int, list[int]] = {}
     write_step: dict[int, int] = {}
+    for u in input_nids:
+        if u not in const_nids:
+            write_step[u] = -1
 
     for t, (kind, nid) in enumerate(schedule):
         w = _step_writes(kind, nid)
@@ -2257,9 +2350,9 @@ def _compute_liveness_and_bypass(
         read_steps.setdefault(output_nid, []).append(len(schedule))
 
     steps: list[Step] = []
-    live: list[int] = []
-    peak_live = 0
-    peak_bits = 0.0
+    live: list[int] = [u for u in input_nids if u not in const_nids]
+    peak_live = len(live)
+    peak_bits = sum(node_bits.get(v, 0.0) for v in live)
     rent_bits = 0.0
     step_bits: list[float] = []
 
@@ -2308,9 +2401,11 @@ def _compute_liveness_and_bypass(
     # steps without being read during that interval.
     branch_prefix = [0]
     for kind, _ in schedule:
-        branch_prefix.append(branch_prefix[-1] + (kind in ("CHOOSE", "DECIDE", "NTT_FOLD")))
+        branch_prefix.append(branch_prefix[-1] + (kind in ("CHOOSE", "DECIDE", "NTT_FOLD", "SCAN")))
     bypass_wires: list[BypassWire] = []
     for v, t_start in write_step.items():
+        if t_start < 0:
+            continue
         r_list = read_steps.get(v, [])
         if not r_list:
             continue

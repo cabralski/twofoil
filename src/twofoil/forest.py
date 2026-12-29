@@ -134,7 +134,7 @@ def plan_forest(prog: TracedProgram, *, for_dist: bool = False) -> ForestPlan | 
     has_rational = False
 
     for node in prog.nodes:
-        if node.op == "DECIDE":
+        if node.op in ("DECIDE", "SCAN", "INPUT"):
             return None
         if node.op == "CHOOSE":
             domain, weights = node.data

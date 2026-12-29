@@ -20,6 +20,8 @@ python examples/01_astronomical_dice_and_expectimax.py
 | [07_dp_and_side_channel_audit.py](07_dp_and_side_channel_audit.py) | Exact `uint8` wrap-around DP audit & biased Boolean masking side-channel leakage | Exact joint distributions | Exact `leakage()` QIF (Shannon + min-entropy) |
 | [08_nested_paths.py](08_nested_paths.py) | Branching routes, guarded walks and adaptive purchases | $4^{127}$, $15^{80}$, $27^{16}$ | Tree contraction, reusable transitions and exact expectimax |
 | [10_composable_models_and_algebra.py](10_composable_models_and_algebra.py) | Composable `@tw.model`, `Distribution`, structured `dict` outputs, `@tw.lift`, and symbolic algebra on $25\text{d}6$ | $6^{25} \approx 2.8 \times 10^{19}$ | Symbolic `.given()` / `.select()` / `.chance()` / `.expect()` without joint materialization |
+| [11_exact_probabilistic_analysis.py](11_exact_probabilistic_analysis.py) | `tw.mark()` single-pass moments/covariance/GF, $4\times 6$ grid single-pass sensitivity & `what_if()`, structured Minesweeper marginals, and $4^{48}$ DNA `nth(10^25)` / `rank()` / `sample(replace=False)` | $2^{38}$ to $4^{48} \approx 7.9 \times 10^{28}$ | `DualSemiring` / `BivariateDualSemiring`, forward-backward sensitivity, structured marginals, combinatorial ranking |
+| [12_markov_chains_and_policies.py](12_markov_chains_and_policies.py) | Length-$10^9$ automaton counts & weather Markov chain, Gambler's Ruin absorbing hitting probs & stopping-time moments, and 5-round push-your-luck optimal `Policy` | $2^{10^9}$ to $6^5$ | `tw.scan()` / `tw.until()` transfer-matrix exponentiation ($M^n$), `BestResult.policy` `.action()` / `.table()` / `.dist()` / `.sample()` |
 
 ## Nested paths benchmark
 

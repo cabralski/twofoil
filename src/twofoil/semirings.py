@@ -361,6 +361,7 @@ class DualSemiring:
     """Truncated power-series semiring Q[eps]/(eps^(order+1))."""
 
     order: int
+    nonnegative_weights: bool = False
 
     @property
     def zero(self) -> Dual:
@@ -382,7 +383,106 @@ class DualSemiring:
     def coerce(self, value: Any) -> Dual:
         if isinstance(value, Dual):
             return value
-        return Dual.constant(value, self.order)
+        d = Dual.constant(value, self.order)
+        if self.nonnegative_weights and d.coeffs[0] < 0:
+            raise ValueError("Probability weights must be nonnegative")
+        return d
+
+
+@dataclass(frozen=True)
+class BivariateDual:
+    """First-order bivariate dual element in Q[eps1, eps2] / (eps1^2, eps2^2).
+
+    Represents `c0 + c1*eps1 + c2*eps2 + c12*eps1*eps2`, enabling exact
+    single-pass E[X], E[Y], E[X*Y], and Cov(X, Y) without materializing
+    the joint distribution.
+    """
+
+    c0: Fraction
+    c1: Fraction
+    c2: Fraction
+    c12: Fraction
+
+    @classmethod
+    def constant(cls, c: int | Fraction | float) -> "BivariateDual":
+        fc = c if isinstance(c, Fraction) else Fraction(str(c)) if isinstance(c, float) else Fraction(c)
+        z = Fraction(0)
+        return cls(fc, z, z, z)
+
+    @classmethod
+    def factor_x(cls, x: int | Fraction | float) -> "BivariateDual":
+        """Factor `1 + x * eps1`."""
+        fx = x if isinstance(x, Fraction) else Fraction(str(x)) if isinstance(x, float) else Fraction(x)
+        z = Fraction(0)
+        return cls(Fraction(1), fx, z, z)
+
+    @classmethod
+    def factor_y(cls, y: int | Fraction | float) -> "BivariateDual":
+        """Factor `1 + y * eps2`."""
+        fy = y if isinstance(y, Fraction) else Fraction(str(y)) if isinstance(y, float) else Fraction(y)
+        z = Fraction(0)
+        return cls(Fraction(1), z, fy, z)
+
+    @classmethod
+    def factor_xy(cls, x: int | Fraction | float, y: int | Fraction | float) -> "BivariateDual":
+        """Factor `(1 + x * eps1)(1 + y * eps2) = 1 + x*eps1 + y*eps2 + (x*y)*eps1*eps2`."""
+        fx = x if isinstance(x, Fraction) else Fraction(str(x)) if isinstance(x, float) else Fraction(x)
+        fy = y if isinstance(y, Fraction) else Fraction(str(y)) if isinstance(y, float) else Fraction(y)
+        return cls(Fraction(1), fx, fy, fx * fy)
+
+    def __add__(self, other: "BivariateDual") -> "BivariateDual":
+        return BivariateDual(
+            self.c0 + other.c0,
+            self.c1 + other.c1,
+            self.c2 + other.c2,
+            self.c12 + other.c12,
+        )
+
+    def __mul__(self, other: "BivariateDual") -> "BivariateDual":
+        return BivariateDual(
+            self.c0 * other.c0,
+            self.c0 * other.c1 + self.c1 * other.c0,
+            self.c0 * other.c2 + self.c2 * other.c0,
+            self.c0 * other.c12 + self.c1 * other.c2 + self.c2 * other.c1 + self.c12 * other.c0,
+        )
+
+    @property
+    def is_zero(self) -> bool:
+        return self.c0 == 0 and self.c1 == 0 and self.c2 == 0 and self.c12 == 0
+
+
+@dataclass(frozen=True)
+class BivariateDualSemiring:
+    """Exact bivariate dual semiring Q[eps1, eps2] / (eps1^2, eps2^2)."""
+
+    nonnegative_weights: bool = False
+
+    @property
+    def zero(self) -> BivariateDual:
+        z = Fraction(0)
+        return BivariateDual(z, z, z, z)
+
+    @property
+    def one(self) -> BivariateDual:
+        z = Fraction(0)
+        return BivariateDual(Fraction(1), z, z, z)
+
+    def add(self, a: BivariateDual, b: BivariateDual) -> BivariateDual:
+        return a + b
+
+    def mul(self, a: BivariateDual, b: BivariateDual) -> BivariateDual:
+        return a * b
+
+    def is_zero(self, a: BivariateDual) -> bool:
+        return a.is_zero
+
+    def coerce(self, value: Any) -> BivariateDual:
+        if isinstance(value, BivariateDual):
+            return value
+        d = BivariateDual.constant(value)
+        if self.nonnegative_weights and d.c0 < 0:
+            raise ValueError("Probability weights must be nonnegative")
+        return d
 
 
 @dataclass(frozen=True)
