@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "twofoil"
+version = "0.1.0"
+description = "Exact tensor-network & frontier-DP compiler for Python, inspired by Arithmetic Tensor Geometry."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Pedro Cabral" },
+]
+keywords = [
+    "tensor-network",
+    "dynamic-programming",
+    "arithmetic-tensor-geometry",
+    "combinatorics",
+    "probabilistic-programming",
+    "generating-functions",
+    "model-counting",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/cabralski/twofoil"
+Repository = "https://github.com/cabralski/twofoil"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/twofoil"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
